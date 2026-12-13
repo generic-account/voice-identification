@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Voice reference finder</title>
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="listener.mjs"></script>
+</head>
+<body>
+  <header class="top">
+    <div class="shell top-inner">
+      <h1>Voice reference finder</h1>
+      <button id="export" disabled>Export preferences</button>
+    </div>
+  </header>
+  <main class="shell">
+    <div class="intro">
+      <p>Which voice would you rather use in conversation?</p>
+      <div class="controls">
+        <label for="task">Playlist</label>
+        <select id="task" disabled>
+          <option value="mixed">All passages</option>
+          <option value="grandfather">Grandfather Passage</option>
+          <option value="rainbow">Rainbow Passage</option>
+        </select>
+        <p id="progress"></p>
+      </div>
+    </div>
+    <section class="comparison" aria-label="Voice comparison" id="comparison" hidden>
+      <p class="passage" id="passage"></p>
+      <p class="prompt" id="prompt"></p>
+      <div class="pair">
+        <article class="voice" data-side="a">
+          <h2>Voice A</h2>
+          <button class="play"><span aria-hidden="true">▶</span> <span class="play-text">Play A</span></button>
+          <div class="timeline"><progress aria-label="Voice A playback"></progress><span class="duration"></span></div>
+          <button class="choose" data-answer="a">Choose A</button>
+          <button class="accent" aria-label="Hide voice A for accent">Outside target accent</button>
+        </article>
+        <article class="voice" data-side="b">
+          <h2>Voice B</h2>
+          <button class="play"><span aria-hidden="true">▶</span> <span class="play-text">Play B</span></button>
+          <div class="timeline"><progress aria-label="Voice B playback"></progress><span class="duration"></span></div>
+          <button class="choose" data-answer="b">Choose B</button>
+          <button class="accent" aria-label="Hide voice B for accent">Outside target accent</button>
+        </article>
+      </div>
+      <div class="alternatives" aria-label="Other answers">
+        <button data-answer="both">Both</button>
+        <button data-answer="neither">Neither</button>
+        <button data-answer="skip">Skip</button>
+      </div>
+    </section>
+    <p id="status" role="status">Loading prepared clips…</p>
+    <button class="accent" id="restore-accents" hidden></button>
+    <details class="preferences" id="preferences" open>
+      <summary>Preferences</summary>
+      <div class="preferences-grid">
+        <section aria-labelledby="ranking-heading">
+          <h2 id="ranking-heading">Ranking</h2>
+          <p id="empty-ranking">Choose A or B to start the ranking.</p>
+          <ol id="ranking-list"></ol>
+        </section>
+        <section aria-labelledby="pitch-heading">
+          <h2 id="pitch-heading">Pitch map</h2>
+          <div id="pitch-map"></div>
+        </section>
+      </div>
+      <div class="preferences-actions">
+        <button id="share-summary" disabled>Download shareable summary</button>
+      </div>
+    </details>
+    <section class="bookmarks" id="bookmarks" aria-labelledby="bookmarks-heading" hidden>
+      <h2 id="bookmarks-heading">Bookmarks <span id="bookmark-count"></span></h2>
+      <ul id="bookmark-list"></ul>
+    </section>
+    <footer><a href="https://sls.csail.mit.edu/downloads/clac/" target="_blank" rel="noreferrer">Audio from MIT CLAC</a> · Haulcy &amp; Glass, 2021 · <a href="https://creativecommons.org/licenses/by-sa/4.0/" target="_blank" rel="noreferrer">CC BY-SA 4.0</a> · Sentence excerpts</footer>
+  </main>
+</body>
+</html>

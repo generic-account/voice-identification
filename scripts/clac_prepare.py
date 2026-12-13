@@ -15,6 +15,8 @@ from pypdf import PdfReader
 
 SCRIPTED_TASKS = ("grandfather", "rainbow")
 SAMPLE_RATE = 16000
+START_PADDING = 0.16
+END_PADDING = 0.22
 
 
 def read_prompts(paper):
@@ -71,7 +73,13 @@ def sentence_ranges(sentences, timed_words, duration):
             end = observed[right][2]
             within_sentence = matched / (right - left + 1)
             if end > start and within_sentence >= 0.85:
-                item.update(start=round(start, 3), end=round(end, 3))
+                before = (observed[left - 1][2] + start) / 2 if left else 0
+                after = (end + observed[right + 1][1]) / 2 if right + 1 < len(observed) else duration
+                # Preserve the aligned words even when neighboring word timestamps overlap.
+                clip_start = max(0, start - START_PADDING, min(start, before))
+                clip_end = min(duration, end + END_PADDING, max(end, after))
+                item.update(start=round(clip_start, 3), end=round(clip_end, 3),
+                            speech_start=round(start, 3), speech_end=round(end, 3))
         ranges.append(item)
     return round(matcher.ratio(), 3), ranges
 
@@ -79,13 +87,14 @@ def sentence_ranges(sentences, timed_words, duration):
 def inspect_metadata(path):
     book = load_workbook(path, read_only=True, data_only=True)
     report = {"sheets": []}
-    countries = {}
+    speakers = {}
     try:
         for sheet in book:
             rows = sheet.values
             headers = [str(value or "") for value in next(rows, ())]
             populated = Counter()
             locations = Counter()
+            genders = Counter()
             count = 0
             for row in rows:
                 if not any(value is not None for value in row):
@@ -93,9 +102,15 @@ def inspect_metadata(path):
                 count += 1
                 record = dict(zip(headers, row))
                 speaker = record.get("speakerID")
-                country = record.get("worker_country")
-                if speaker and country and not str(country).startswith("None"):
-                    countries[str(speaker)] = str(country).strip()
+                country = str(record.get("worker_country") or "").strip()
+                gender = str(record.get("gender") or "").strip().casefold() or None
+                if speaker:
+                    speakers[str(speaker)] = {
+                        "worker_country": country if country and not country.startswith("None") else None,
+                        "gender": gender,
+                    }
+                if gender:
+                    genders[gender] += 1
                 for title, value in zip(headers, row):
                     if not title or value is None or str(value).strip() in {"", "NA", "None", "None (None)"}:
                         continue
@@ -105,10 +120,11 @@ def inspect_metadata(path):
             report["sheets"].append({
                 "name": sheet.title, "rows": count, "columns": headers,
                 "populated": dict(populated), "country_counts": dict(locations),
+                "gender_counts": dict(genders),
             })
     finally:
         book.close()
-    return report, countries
+    return report, speakers
 
 
 def screen(model, path, sentences, output, write_clips):
@@ -140,10 +156,10 @@ def screen(model, path, sentences, output, write_clips):
         usable = reading_usable and "start" in item
         item.update(sentence=index, text=sentence, status="candidate" if usable else "review")
         if usable and write_clips:
-            destination = output / f"sentence-{index:02}.wav"
-            destination.parent.mkdir(parents=True, exist_ok=True)
             start = round(item["start"] * SAMPLE_RATE)
             end = round(item["end"] * SAMPLE_RATE)
+            destination = output / f"sentence-{index:02}-{start}-{end}.wav"
+            destination.parent.mkdir(parents=True, exist_ok=True)
             samples = np.clip(audio[start:end], -1.0, 32767 / 32768)
             with wave.open(str(destination), "wb") as clip:
                 clip.setparams((1, 2, SAMPLE_RATE, 0, "NONE", "not compressed"))
@@ -169,17 +185,19 @@ def main():
     parser.add_argument("--metadata-only", action="store_true")
     parser.add_argument("--us-only", action="store_true",
                         help="Use the workbook's reported worker country")
+    parser.add_argument("--gender", choices=("female", "male", "other"),
+                        help="Only prepare readings with this self-reported gender")
     parser.add_argument("--write-clips", action="store_true")
     args = parser.parse_args()
 
     args.output.mkdir(parents=True, exist_ok=True)
     metadata = args.input / "metadata.xlsx"
-    countries = {}
+    speakers = {}
     if metadata.exists():
-        report, countries = inspect_metadata(metadata)
+        report, speakers = inspect_metadata(metadata)
         (args.output / "metadata-summary.json").write_text(json.dumps(report, indent=2) + "\n")
         print(json.dumps(report, indent=2))
-    elif args.metadata_only or args.us_only:
+    elif args.metadata_only or args.us_only or args.gender:
         parser.error(f"missing {metadata}")
     if args.metadata_only:
         return
@@ -189,20 +207,26 @@ def main():
     if args.speaker:
         sources = [path for path in sources if path.stem in args.speaker]
     if args.us_only:
-        sources = [path for path in sources if countries.get(path.stem) == "United States (US)"]
+        sources = [path for path in sources
+                   if speakers.get(path.stem, {}).get("worker_country") == "United States (US)"]
+    if args.gender:
+        sources = [path for path in sources
+                   if speakers.get(path.stem, {}).get("gender") == args.gender]
     sources = sources[:args.limit]
     if not sources:
         parser.error("no Grandfather WAVs found")
     model = WhisperModel(args.model, device="cpu", compute_type="int8",
                          cpu_threads=4, download_root="data/models")
     totals = Counter()
-    with (args.output / "readings.jsonl").open("w", encoding="utf-8") as manifest:
+    manifest_path = args.output / "readings.jsonl"
+    staged_path = manifest_path.with_suffix(".jsonl.part")
+    with staged_path.open("w", encoding="utf-8") as manifest:
         for grandfather in sources:
             speaker = grandfather.stem
             for task, sentences in prompts.items():
                 path = args.input / task / grandfather.name
                 row = {"schema_version": 1, "speaker": speaker, "task": task,
-                       "worker_country": countries.get(speaker),
+                       **speakers.get(speaker, {"worker_country": None, "gender": None}),
                        "source": path.relative_to(args.input).as_posix(),
                        "model": args.model,
                        "prompt_sha256": hashlib.sha256("\n".join(sentences).encode()).hexdigest(),
@@ -219,6 +243,7 @@ def main():
                 totals[(task, row["status"])] += 1
                 manifest.write(json.dumps(row, ensure_ascii=False) + "\n")
                 manifest.flush()
+    staged_path.replace(manifest_path)
     for (task, status), count in sorted(totals.items()):
         print(f"{task}: {status}={count}")
 
