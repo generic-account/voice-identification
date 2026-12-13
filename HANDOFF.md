@@ -16,7 +16,7 @@ The user wants minimal, black, Markdown-like pages, plain typography, clean char
 
 ## Git and working tree
 
-Private remote: `git@github.com:generic-account/voice-identification.git`. Local branch `main` tracks `origin/main`. The last commit on both was `66c27f4` (`Start CLAC voice catalog pipeline`). The prototype, research scripts, and Rust/Wasm starter after that commit are **uncommitted** local changes. Do not reset or clean the tree or expect a clone of the remote to contain them. The workspace is the continuity point. `data/` and generated build outputs are ignored. Leave the full dataset, model caches, and generated audio out of Git.
+Private remote: `git@github.com:generic-account/voice-identification.git`. Local branch `main` tracks `origin/main`. The last commit on both was `66c27f4` (`Start CLAC voice catalog pipeline`). The prototype and research scripts are committed locally on branch `listener-prototype` (not pushed). Do not expect a clone of the remote to contain them. `data/` and generated build outputs are ignored. Leave the full dataset, model caches, and generated audio out of Git.
 
 ## CLAC and study
 
@@ -59,26 +59,23 @@ OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 "$study_python" scripts/clac_study.py \
 OPENBLAS_NUM_THREADS=1 "$study_python" scripts/clac_study_report.py
 ```
 
-## Listener and unfinished Rust/Wasm start
+## Listener
 
-The working prototype is plain HTML/CSS/ES modules under `web/`, served on localhost through `scripts/serve_listener.py`. The browser saves the session on its origin under `voice-reference-us-female-session-v1`. Keep the address `http://127.0.0.1:8765/`, the storage key, the versioned JSON, and stable clip IDs to retain votes across iterations. The server was responding at handoff and was previously detached separately from the study. Restart only the listener if its routes need updating:
+The working prototype is plain HTML/CSS/ES modules under `web/`, served on localhost through `scripts/serve_listener.py`. There is no build step. The browser saves the session on its origin under `voice-reference-us-female-session-v1`. Keep the address `http://127.0.0.1:8765/`, the storage key, the versioned JSON, and stable clip IDs to retain votes across iterations. The listener runs detached and logs to `data/listener.log`. Restart it after changing server routes:
 
 ```sh
-python3 scripts/serve_listener.py
+setsid nohup python3 scripts/serve_listener.py > data/listener.log 2>&1 < /dev/null &
 ```
 
-Features already verified in Chrome before the interrupted Rust changes: playback, mixed passages with matched sentences, the accent filter, persistence, ranking and pitch chart, and both export formats. An old preview is in `data/preferences-preview.png`. It represents the original light styling, not the target aesthetic.
+Analysis stays offline in Python. The browser only handles votes: `web/pairs.mjs` picks matched pairs (coverage scheduler, mixed alternation, clip-pair dedup, seeded placement) and `web/preferences.mjs` fits the Bradley–Terry ranking and draws the pitch chart. Scheduler tests: `node --test tests/`.
 
-Started just before the handoff request:
+A Rust/Wasm port of the scheduler was built, verified identical to the JS version, and then removed on December 13, 2026 because it added a build step without a speed benefit at this scale. It is preserved in commit `11f3059` on branch `listener-prototype`. Reconsider Wasm only if the browser starts analyzing live audio (for example, the user's own voice), where Speedy Voice Space's Rust DSP could be reused.
 
-- `listener-core/` is a pure Rust scheduler crate with a wasm-bindgen JSON boundary. It ports the existing coverage scheduler, including mixed alternation, exact clip-pair deduplication, prior voice-pair avoidance, and deterministic seeded placement. Ranking is still JS. The `wasm32-unknown-unknown` release build **succeeded**, but native checks, JS/Rust parity over saved/pilot sessions, and the worker path in Chrome are not yet verified.
-- `scripts/build_listener_wasm.sh` generates `web/wasm/` using matching `wasm-bindgen 0.2.125`. The raw Wasm exists under `listener-core/target/`, but generated browser bindings were **not** present at handoff. A CLI binary is currently in `/tmp/voice-wasm-bindgen/wasm-bindgen`. Set `WASM_BINDGEN=/tmp/voice-wasm-bindgen/wasm-bindgen` and run `sh scripts/build_listener_wasm.sh` or install the matching CLI. Restart the listener so it serves the newly allowed Worker and Wasm assets.
-- `web/pair-worker.mjs` owns the Wasm module. `web/pair-client.mjs` verifies returned clip IDs and falls back to the existing JS scheduler when the worker or Wasm is unavailable. `web/listener.mjs` now awaits pair selection and ignores stale requests. The detached listener may still have the old Python route whitelist in memory, so a page response alone does not show that the Worker is being served.
-- The HTML was partially simplified before the stop request: heading and prompt are compact, Preferences is inline/open, and the star and top Preferences link are gone. Existing saved bookmarks remain accessible if any exist. The stylesheet was **not rewritten** and still uses the prototype's warm light palette. No further styling was attempted after the stop instruction.
+The HTML was partially simplified: heading and prompt are compact, Preferences is inline/open, and the star and top Preferences link are gone. Existing saved bookmarks remain accessible if any exist. The stylesheet still uses the prototype's warm light palette. An old preview is in `data/preferences-preview.png`.
 
 ## Order of work when resuming
 
 1. Inspect the study log and 80-speaker report. When the full run completes, compare replication of axes across passages and within sentences, inspect the loadings and outliers, and listen to real voices at each end before naming axes. The intended browser chart should visualize only features we can explain, with preferences highlighted.
-2. Finish verifying the existing Wasm starter before changing algorithms. Generate bindings, verify the worker actually loads Wasm in Chrome, compare Wasm vs. JS pair output on the same catalog and persisted votes, and run `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test`, and `cargo doc --no-deps` from `listener-core/`. Ensure matching prompts, accent restoration, exports, and saved browser data still work.
+2. Keep the browser verification loop: headless Chrome via Playwright checks console errors, playback, votes, accent restore, reload resume, and export.
 3. When the user resumes formatting, match the two reference sites using true black, type and spacing from the homepage, a legible compact plot, simple controls and short labels. No promotional text or new copy sections. Keep working locally and let the user review the screenshot. Static deployment is a later step and requires an appropriate clip subset and its attribution.
 4. Expand the listener pilot beyond six voices using prepared, screened clips. Then add the inline adaptive scheduler and an evidence-based preferences summary. Preserve same-sentence A/B pairs, use fresh clips to check favorites, and keep exploration. Keep PCA/measurement preparation offline. The browser can consume a versioned catalog and cached study features. Leaving the experimental study running does not require any browser changes.

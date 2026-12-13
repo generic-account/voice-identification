@@ -12,8 +12,6 @@ from urllib.parse import quote, unquote, urlsplit
 WEB = Path(__file__).resolve().parents[1] / "web"
 ASSETS = {
     "index.html", "style.css", "listener.mjs", "pairs.mjs", "preferences.mjs",
-    "pair-client.mjs", "pair-worker.mjs", "wasm/listener_core.js",
-    "wasm/listener_core_bg.wasm",
 }
 
 
@@ -64,8 +62,6 @@ def catalog(prepared):
 
 
 class ListenerHandler(SimpleHTTPRequestHandler):
-    extensions_map = {**SimpleHTTPRequestHandler.extensions_map, ".wasm": "application/wasm"}
-
     def __init__(self, *args, prepared, **kwargs):
         self.prepared = prepared
         super().__init__(*args, directory=WEB, **kwargs)

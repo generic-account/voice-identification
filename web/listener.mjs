@@ -1,4 +1,4 @@
-import { selectPair } from "./pair-client.mjs";
+import { nextPair } from "./pairs.mjs";
 import { preferenceSummary, renderPreferences } from "./preferences.mjs";
 
 const storageKey = "voice-reference-us-female-session-v1";
@@ -126,19 +126,12 @@ function updatePreferences() {
   if (byId("preferences").open) renderPreferences(clips, features, session, play);
 }
 
-let pairRequest = 0;
-async function renderPair(announcement = "") {
+function renderPair(announcement = "") {
   stopPlayback();
-  const request = ++pairRequest;
-  pair = null;
   const comparison = byId("comparison");
-  comparison.inert = true;
   const excluded = new Set(session.accent_exclusions.map(entry => entry.voice));
   const eligible = clips.filter(clip => !excluded.has(clip.voice));
-  const next = await selectPair(eligible, session.votes, session.playlist, session.seed);
-  if (request !== pairRequest) return;
-  pair = next;
-  comparison.inert = false;
+  pair = nextPair(eligible, session.votes, session.playlist, session.seed);
   comparison.hidden = !pair;
   const inPlaylist = entry => session.playlist === "mixed" || entry.task === session.playlist;
   const voices = new Set(eligible.filter(inPlaylist).map(clip => clip.voice)).size;
