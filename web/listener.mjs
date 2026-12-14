@@ -1,5 +1,6 @@
 import { nextPair } from "./pairs.mjs";
-import { preferenceSummary, renderPreferences } from "./preferences.mjs";
+import { createExplorer } from "./explorer.mjs";
+import { parseShortlist, renderPreferences, renderShortlist, shortlistLink } from "./preferences.mjs";
 
 const storageKey = "voice-reference-us-female-session-v1";
 const byId = (id) => document.getElementById(id);
@@ -50,8 +51,6 @@ function persist() {
   } catch {
     storageUnavailable = true;
   }
-  byId("export").disabled =
-    !(session.votes.length || session.bookmarks.length || session.accent_exclusions.length);
 }
 
 function stopPlayback() {
@@ -122,8 +121,31 @@ function renderBookmarks() {
   }
 }
 
+let explorer = null;
+
+// Ranking scores color the voice explorer, scaled across the voices compared so far.
 function updatePreferences() {
-  if (byId("preferences").open) renderPreferences(clips, features, session, play);
+  const ranked = renderPreferences(clips, features, session, play);
+  if (!explorer) return;
+  const low = Math.min(...ranked.map(row => row.score));
+  const high = Math.max(...ranked.map(row => row.score));
+  explorer.setScores(new Map(ranked.map(row => [
+    row.voice.replace(/^clac:/, ""), high - low > 1e-6 ? (row.score - low) / (high - low) : 0.5,
+  ])));
+}
+
+async function loadExplorer() {
+  try {
+    const response = await fetch("explorer.json");
+    if (!response.ok) return;
+    const data = await response.json();
+    if (data.schema_version !== 1) return;
+    byId("explorer").hidden = false;
+    explorer = createExplorer(data, { play });
+    updatePreferences();
+  } catch (error) {
+    console.error(error);
+  }
 }
 
 function renderPair(announcement = "") {
@@ -140,7 +162,6 @@ function renderPair(announcement = "") {
   const restore = byId("restore-accents");
   restore.hidden = excluded.size === 0;
   restore.textContent = `Restore ${excluded.size} hidden ${excluded.size === 1 ? "voice" : "voices"}`;
-  byId("status").classList.toggle("has-pair", Boolean(pair));
   updatePreferences();
   if (!pair) {
     showStatus(voices < 2 ? "This reading needs two eligible voices with a matching sentence."
@@ -202,26 +223,26 @@ byId("restore-accents").addEventListener("click", () => {
   renderPair("Hidden voices restored.");
 });
 
-byId("preferences").addEventListener("toggle", updatePreferences);
-
-function downloadFile(name, content, type) {
-  const blob = new Blob([content], { type });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = name;
-  link.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
-byId("export").addEventListener("click", () => {
-  downloadFile("voice-preferences.json", JSON.stringify(session, null, 2), "application/json");
+byId("share-link").addEventListener("click", async () => {
+  const link = shortlistLink(clips, session);
+  if (!link) return;
+  const field = byId("share-url");
+  const note = byId("share-status");
+  field.value = link;
+  try {
+    await navigator.clipboard.writeText(link);
+    field.hidden = true;
+    note.textContent = "Link copied.";
+  } catch {
+    field.hidden = false;
+    field.select();
+    note.textContent = "Copy this link.";
+  }
 });
 
-byId("share-summary").addEventListener("click", () => {
-  const summary = preferenceSummary(clips, features, session);
-  if (summary) downloadFile("voice-preferences-summary.txt", summary, "text/plain;charset=utf-8");
-});
+// A shared link opens a listen-only view and leaves this browser's session alone.
+const shared = parseShortlist(location.hash);
+addEventListener("hashchange", () => location.reload());
 
 try {
   const response = await fetch("catalog.json", { cache: "no-store" });
@@ -230,14 +251,20 @@ try {
   if (catalog.schema_version !== 1 || !Array.isArray(catalog.clips)) throw new Error("Invalid catalog");
   clips = catalog.clips;
   features = catalog.features ?? {};
-  task.disabled = false;
-  persist();
-  renderPair();
-  renderBookmarks();
+  if (shared) {
+    byId("listening").hidden = true;
+    byId("playlist-control").hidden = true;
+    byId("shared").hidden = false;
+    renderShortlist(clips, features, shared, play);
+  } else {
+    task.disabled = false;
+    persist();
+    renderPair();
+    renderBookmarks();
+    loadExplorer();
+  }
 } catch (error) {
   console.error(error);
   renderBookmarks();
-  byId("export").disabled =
-    !(session.votes.length || session.bookmarks.length || session.accent_exclusions.length);
   showStatus("Could not load the listening catalog. Check the local server and reload.");
 }

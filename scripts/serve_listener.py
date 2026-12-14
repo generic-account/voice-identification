@@ -7,12 +7,23 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 import json
 from pathlib import Path
-from urllib.parse import quote, unquote, urlsplit
+import re
+from threading import Lock
+from urllib.parse import parse_qs, quote, unquote, urlsplit
+import wave
+from zipfile import ZipFile
 
 WEB = Path(__file__).resolve().parents[1] / "web"
-ASSETS = {
-    "index.html", "style.css", "listener.mjs", "pairs.mjs", "preferences.mjs",
-}
+# Any page file directly under web/ is served; nothing else in the repository is.
+ASSET_SUFFIXES = {".html", ".css", ".mjs"}
+
+
+def is_asset(path):
+    relative = path.removeprefix("/")
+    if not relative or "/" in relative or relative.startswith("."):
+        return False
+    file = WEB / relative
+    return file.suffix in ASSET_SUFFIXES and file.is_file()
 
 
 def catalog(prepared):
@@ -61,13 +72,56 @@ def catalog(prepared):
     return {"schema_version": 1, "source": "CLAC", "clips": available, "features": features}
 
 
+AUDIO = re.compile(r"/audio/(grandfather|rainbow)/(spk\d+)\.wav")
+MAX_CLIP_SECONDS = 120
+
+
+class Archive:
+    """One shared handle on the CLAC ZIP; recordings are sliced from it on request."""
+
+    def __init__(self, path):
+        self.path = path
+        self.archive = None
+        self.lock = Lock()
+
+    def clip(self, task, speaker, start, end):
+        with self.lock:
+            if self.archive is None:
+                self.archive = ZipFile(self.path)
+            data = self.archive.read(f"CLAC-Dataset/{task}/{speaker}.wav")
+        with wave.open(BytesIO(data)) as source:
+            rate = source.getframerate()
+            first = max(0, round(start * rate))
+            last = min(source.getnframes(), round(end * rate)) if end is not None else source.getnframes()
+            if last <= first:
+                raise ValueError("empty clip")
+            source.setpos(first)
+            frames = source.readframes(last - first)
+            output = BytesIO()
+            with wave.open(output, "wb") as clip:
+                clip.setparams(source.getparams())
+                clip.writeframes(frames)
+        return output.getvalue()
+
+
 class ListenerHandler(SimpleHTTPRequestHandler):
-    def __init__(self, *args, prepared, **kwargs):
+    def __init__(self, *args, prepared, explorer, archive, **kwargs):
         self.prepared = prepared
+        self.explorer = explorer
+        self.archive = archive
         super().__init__(*args, directory=WEB, **kwargs)
 
+    def send_bytes(self, data, content_type, cache="no-store"):
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", cache)
+        self.end_headers()
+        return BytesIO(data)
+
     def send_head(self):
-        path = unquote(urlsplit(self.path).path)
+        url = urlsplit(self.path)
+        path = unquote(url.path)
         if path == "/catalog.json":
             try:
                 data = json.dumps(catalog(self.prepared)).encode()
@@ -75,13 +129,26 @@ class ListenerHandler(SimpleHTTPRequestHandler):
                 self.log_error("Cannot read catalog: %s", error)
                 self.send_error(500, "Could not read the prepared catalog")
                 return None
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(data)))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            return BytesIO(data)
-        if path == "/" or path.removeprefix("/") in ASSETS:
+            return self.send_bytes(data, "application/json")
+        if path == "/explorer.json" and self.explorer.is_file():
+            return self.send_bytes(self.explorer.read_bytes(), "application/json")
+        if match := AUDIO.fullmatch(path):
+            query = parse_qs(url.query)
+            try:
+                start = float(query.get("start", ["0"])[0])
+                end = float(query["end"][0]) if "end" in query else None
+                if start < 0 or (end is not None and not 0 < end - start <= MAX_CLIP_SECONDS):
+                    raise ValueError("bad clip range")
+                data = self.archive.clip(*match.groups(), start, end)
+            except KeyError:
+                self.send_error(404)
+                return None
+            except (ValueError, OSError, wave.Error) as error:
+                self.log_error("Cannot cut clip: %s", error)
+                self.send_error(400, "Invalid clip request")
+                return None
+            return self.send_bytes(data, "audio/wav", cache="max-age=86400")
+        if path == "/" or is_asset(path):
             return super().send_head()
         if path.startswith("/clips/"):
             root = (self.prepared / "clips").resolve()
@@ -99,9 +166,12 @@ class ListenerHandler(SimpleHTTPRequestHandler):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--prepared", type=Path, default=Path("data/prepared"))
+    parser.add_argument("--explorer", type=Path, default=Path("data/explorer/voices.json"))
+    parser.add_argument("--archive", type=Path, default=Path("data/CLAC-Dataset.zip"))
     parser.add_argument("--port", type=int, default=8765)
     args = parser.parse_args()
-    handler = partial(ListenerHandler, prepared=args.prepared.resolve())
+    handler = partial(ListenerHandler, prepared=args.prepared.resolve(),
+                      explorer=args.explorer.resolve(), archive=Archive(args.archive.resolve()))
     with ThreadingHTTPServer(("127.0.0.1", args.port), handler) as server:
         print(f"Open http://127.0.0.1:{server.server_port}", flush=True)
         try:

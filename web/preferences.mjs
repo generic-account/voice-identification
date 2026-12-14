@@ -51,17 +51,6 @@ function voiceName(id) {
   return number ? `Voice ${number}` : id;
 }
 
-function axis(values, unit) {
-  const lower = Math.min(...values);
-  const upper = Math.max(...values);
-  const step = Math.max(unit, Math.ceil((upper - lower) / (3 * unit)) * unit);
-  const min = Math.max(0, Math.floor((lower - step * .15) / step) * step);
-  const max = Math.max(min + step * 2, Math.ceil((upper + step * .15) / step) * step);
-  const ticks = [];
-  for (let tick = min; tick <= max; tick += step) ticks.push(tick);
-  return { ticks, percent: value => 100 * (value - min) / (max - min) };
-}
-
 function availableVoices(clips, session) {
   const excluded = new Set(session.accent_exclusions.map(entry => entry.voice));
   const available = new Map();
@@ -78,32 +67,53 @@ function availableVoices(clips, session) {
   return available;
 }
 
-export function preferenceSummary(clips, features, session) {
+const shortlistSize = 10;
+const rankingListSize = 10;
+const shortlistKey = "shortlist";
+
+// Links carry voice IDs only, never votes. CLAC IDs drop their prefix to stay short.
+export function shortlistLink(clips, session) {
   const ranked = rankVoices(session.votes, availableVoices(clips, session));
   if (!ranked.length) return "";
-  const lines = [
-    "My voice preferences",
-    "",
-    "Shortlist from my A/B listening choices.",
-    "Source: MIT's Crowdsourced Language Assessment Corpus (CLAC), Haulcy & Glass, 2021.",
-    "https://sls.csail.mit.edu/downloads/clac/",
-    "",
-  ];
-  for (const row of ranked.slice(0, 10)) {
-    const values = features[row.voice];
-    const pitch = values
-      ? ` — median pitch ${values.median_pitch_hz} Hz, pitch span ${values.pitch_span_st} semitones` : "";
-    lines.push(`${row.rank}. ${voiceName(row.voice)} (${row.voice}) — ${row.wins} wins, ${row.losses} losses${pitch}`);
-  }
-  lines.push("", "Pitch measurements are from the full Grandfather reading.");
-  return lines.join("\n") + "\n";
+  const ids = ranked.slice(0, shortlistSize).map(row => row.voice.replace(/^clac:/, ""));
+  const url = new URL(location.href);
+  url.hash = `${shortlistKey}=${ids.map(encodeURIComponent).join(",")}`;
+  return url.href;
+}
+
+export function parseShortlist(hash) {
+  const params = new URLSearchParams(hash.replace(/^#/, ""));
+  if (!params.has(shortlistKey)) return null;
+  return params.get(shortlistKey).split(",").filter(Boolean)
+    .map(id => (id.includes(":") ? id : `clac:${id}`));
+}
+
+export function renderShortlist(clips, features, voices, playClip) {
+  const available = availableVoices(clips, { accent_exclusions: [], playlist: "mixed" });
+  const list = document.getElementById("shortlist-list");
+  list.replaceChildren();
+  voices.forEach((voice, index) => {
+    const item = el("li");
+    const values = features[voice];
+    const detail = values ? `${values.median_pitch_hz} Hz · ${values.pitch_span_st} st` : "";
+    const button = el("button", "Play");
+    button.type = "button";
+    button.setAttribute("aria-label", `Play ${voiceName(voice)}`);
+    const clip = available.get(voice);
+    if (clip) button.onclick = () => playClip(clip, button, button, "Play");
+    else {
+      button.disabled = true;
+      button.title = "Not in this catalog";
+    }
+    item.append(el("span", String(index + 1), "rank-number"), el("strong", voiceName(voice)),
+      el("span", detail, "record"), button);
+    list.append(item);
+  });
 }
 
 export function renderPreferences(clips, features, session, playClip) {
   const available = availableVoices(clips, session);
   const ranked = rankVoices(session.votes, available);
-  const saved = new Set(session.bookmarks.map(clip => clip.voice));
-  const favored = new Set(ranked.filter(row => row.wins > row.losses).map(row => row.voice));
 
   function replay(voice) {
     const button = el("button", "Play");
@@ -113,76 +123,27 @@ export function renderPreferences(clips, features, session, playClip) {
     return button;
   }
 
-  const list = document.getElementById("ranking-list");
-  list.replaceChildren();
-  document.getElementById("empty-ranking").hidden = ranked.length > 0;
-  document.getElementById("share-summary").disabled = ranked.length === 0;
-  ranked.forEach(row => {
-    const item = el("li");
-    const number = el("span", String(row.rank), "rank-number");
-    const info = el("div");
-    info.append(el("strong", voiceName(row.voice) + (saved.has(row.voice) ? " ★" : "")));
-    info.append(el("small", `${row.wins} ${row.wins === 1 ? "win" : "wins"} · ${row.losses} ${row.losses === 1 ? "loss" : "losses"}`));
-    item.append(number, info, replay(row.voice));
-    list.append(item);
-  });
-
-  const map = document.getElementById("pitch-map");
-  const previouslySelected = map.querySelector('[aria-pressed="true"]')?.dataset.voice;
-  map.replaceChildren();
-  const points = Object.entries(features).filter(([voice, values]) => available.has(voice) &&
-    Number.isFinite(values.median_pitch_hz) && Number.isFinite(values.pitch_span_st));
-  if (!points.length) {
-    map.append(el("p", "Pitch measurements aren’t available for this catalog yet.", "panel-note"));
-    return;
+  function fill(id, rows) {
+    const list = document.getElementById(id);
+    list.replaceChildren(...rows.map(row => {
+      const item = el("li");
+      const record = el("span", `${row.wins}–${row.losses}`, "record");
+      record.title = `${row.wins} ${row.wins === 1 ? "win" : "wins"}, ${row.losses} ${row.losses === 1 ? "loss" : "losses"}`;
+      item.append(el("span", String(row.rank), "rank-number"), el("strong", voiceName(row.voice)),
+        record, replay(row.voice));
+      return item;
+    }));
   }
 
-  const x = axis(points.map(([, values]) => values.median_pitch_hz), 10);
-  const y = axis(points.map(([, values]) => values.pitch_span_st), 1);
-  const chart = el("div", undefined, "pitch-chart");
-  chart.setAttribute("role", "group");
-  chart.setAttribute("aria-label", "Voice pitch scatter plot");
-  const plot = el("div", undefined, "plot");
-  const detail = el("div", undefined, "plot-detail");
-  const legend = el("div", undefined, "chart-key");
-  legend.append(el("span", "More wins than losses", "key-favored"));
-  if (saved.size) legend.append(el("span", "Bookmarked", "key-bookmarked"));
-  function tick(value, isX) {
-    const mark = el("span", String(value), isX ? "tick x-tick" : "tick y-tick");
-    const position = (isX ? x : y).percent(value);
-    mark.style[isX ? "left" : "bottom"] = `${position}%`;
-    mark.setAttribute("aria-hidden", "true");
-    plot.append(mark);
-  }
-  x.ticks.forEach(value => tick(value, true));
-  y.ticks.forEach(value => tick(value, false));
-  const buttons = new Map();
-  function select(voice, values) {
-    for (const [id, button] of buttons) button.setAttribute("aria-pressed", String(id === voice));
-    const description = el("div");
-    description.append(el("strong", voiceName(voice)));
-    description.append(el("small", `${values.median_pitch_hz} Hz median · ${values.pitch_span_st} semitones span`));
-    detail.replaceChildren(description, replay(voice));
-  }
-  for (const [voice, values] of points) {
-    const dot = el("button", undefined, "plot-dot");
-    dot.type = "button";
-    dot.dataset.voice = voice;
-    dot.classList.toggle("favored", favored.has(voice));
-    dot.classList.toggle("bookmarked", saved.has(voice));
-    dot.style.left = `${x.percent(values.median_pitch_hz)}%`;
-    dot.style.bottom = `${y.percent(values.pitch_span_st)}%`;
-    dot.setAttribute("aria-pressed", "false");
-    dot.title = `${voiceName(voice)}: ${values.median_pitch_hz} Hz, ${values.pitch_span_st} semitones`;
-    dot.setAttribute("aria-label", dot.title);
-    dot.onclick = () => select(voice, values);
-    buttons.set(voice, dot);
-    plot.append(dot);
-  }
-  chart.append(el("span", "Pitch span (semitones)", "y-label"), plot,
-    el("span", "Median pitch (Hz)", "x-label"));
-  map.append(chart, legend, detail);
-  const initial = points.find(([voice]) => voice === previouslySelected)
-    ?? points.find(([voice]) => voice === ranked[0]?.voice) ?? points[0];
-  select(...initial);
+  // Mirror the top and bottom of the ranking. With few voices the two lists split them.
+  const count = ranked.length;
+  const highest = Math.min(rankingListSize, Math.ceil(count / 2));
+  const lowest = Math.min(rankingListSize, Math.floor(count / 2));
+  fill("ranking-high", ranked.slice(0, highest));
+  fill("ranking-low", ranked.slice(count - lowest).reverse());
+  document.getElementById("ranking-lists").hidden = count === 0;
+  document.getElementById("empty-ranking").hidden = count > 0;
+  document.getElementById("share-link").disabled = count === 0;
+
+  return ranked;
 }
