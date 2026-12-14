@@ -42,7 +42,14 @@ her along one or two axes.
   voices.
   - Axes are switchable between 10 PCA components and 88 raw acoustic measurements, for either passage.
   - Pan and zoom like a map; points are colored by ranking score.
-  - Clicking a voice plays it and lists its 8 nearest neighbors on the current axes.
+  - Clicking a voice plays it and lists its 8 nearest neighbors. "Nearest by" picks the
+    distance (`web/neighbors.mjs`): the two visible axes (scaled by spread), all 10 PCs, or all
+    components of one speaker embedding (plain Euclidean).
+  - Speaker-embedding axes (ECAPA and WavLM speaker, 20 recording-cleaned standardized PCs each)
+    live in a separate file, `data/explorer/voices-emb.json`, made by
+    `scripts/add_embedding_axes.py`. Serve it with `serve_listener.py --explorer
+    data/explorer/voices-emb.json` and `build_static.py --explorer data/explorer/voices-emb.json`.
+    The model pools ignore these axes (tests prove the pool is identical).
 - **Storage.** The session lives in browser `localStorage`, key `voice-reference-us-female-session-v1`
   (schema_version 1: seed, playlist, votes, bookmarks, accent_exclusions).
   - Each vote records timestamp, task, script hash, sentence, answer, and the clip and voice ID on

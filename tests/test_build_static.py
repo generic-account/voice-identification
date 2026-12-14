@@ -95,7 +95,11 @@ class StaticBuildTests(unittest.TestCase):
         original = {p: p.stat().st_mtime_ns for p in (self.output / "audio").glob("*.mp3")}
         missing = next(iter(original))
         missing.rename(missing.with_suffix(".mp3.part"))
-        build_static.build(self.data, self.output, self.bundle, workers=2)
+        # An alternative explorer file, such as voices-emb.json, is published as explorer.json.
+        alternative = self.explorer.with_name("voices-emb.json")
+        alternative.write_text('{"schema_version":1,"axes":[],"voices":[]}\n')
+        build_static.build(self.data, self.output, self.bundle, workers=2, explorer=alternative)
+        self.assertEqual((self.output / "explorer.json").read_bytes(), alternative.read_bytes())
         self.assertTrue(missing.is_file())
         self.assertFalse(missing.with_suffix(".mp3.part").exists())
         for path, modified in original.items():

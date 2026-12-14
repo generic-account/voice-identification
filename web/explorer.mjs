@@ -1,10 +1,15 @@
-// Browse every study voice under any pair of axes (PCA projections or raw
-// measurements), listen to it, and find its nearest neighbors on those axes.
+// Browse every study voice under any pair of axes (PCA projections, raw measurements or
+// speaker-embedding components), listen to it, and find its nearest neighbors on those axes
+// or over a whole group of axes.
+import { groupRows, nearest, neighborChoices, visibleAxes } from "./neighbors.mjs";
 import { createScatter } from "./scatter.mjs";
 
 const viewKey = "voice-explorer-view-v1";
 const neighborCount = 8;
-const defaults = { x: "F0semitoneFrom27.5Hz_sma3nz_percentile50.0", y: "F2frequency_sma3nz_amean", passage: "grandfather" };
+const defaults = {
+  x: "F0semitoneFrom27.5Hz_sma3nz_percentile50.0", y: "F2frequency_sma3nz_amean", passage: "grandfather",
+  near: visibleAxes,
+};
 const passageNames = { grandfather: "Grandfather", rainbow: "Rainbow" };
 
 function el(tag, text, className) {
@@ -19,7 +24,7 @@ function voiceName(id) {
   return number ? `Voice ${number}` : id;
 }
 
-function loadView(axes) {
+function loadView(axes, choices) {
   try {
     const saved = JSON.parse(localStorage.getItem(viewKey) ?? "{}");
     const valid = id => axes.has(id);
@@ -27,6 +32,7 @@ function loadView(axes) {
       x: valid(saved.x) ? saved.x : defaults.x,
       y: valid(saved.y) ? saved.y : defaults.y,
       passage: passageNames[saved.passage] ? saved.passage : defaults.passage,
+      near: choices.has(saved.near) ? saved.near : defaults.near,
       selected: typeof saved.selected === "string" ? saved.selected : null,
     };
   } catch {
@@ -45,13 +51,20 @@ export function createExplorer(data, { play, staticClips = null }) {
       staticPreviews.set(key, clip);
     }
   }
-  const state = loadView(axes);
+  const choices = new Map(neighborChoices(data.axes).map(choice => [choice.value, choice]));
+  const state = loadView(axes, choices);
   let scores = new Map();
 
   const xSelect = document.getElementById("axis-x");
   const ySelect = document.getElementById("axis-y");
   const passageSelect = document.getElementById("axis-passage");
+  const nearSelect = document.getElementById("near-by");
   const detail = document.getElementById("voice-detail");
+  for (const choice of choices.values()) {
+    const option = el("option", choice.label);
+    option.value = choice.value;
+    nearSelect.append(option);
+  }
   for (const select of [xSelect, ySelect]) {
     const groups = new Map();
     for (const axis of axes.values()) {
@@ -103,19 +116,15 @@ export function createExplorer(data, { play, staticClips = null }) {
     return points;
   }
 
-  // Distance on the two visible axes, each scaled by its spread across voices.
+  // On the visible axes, distance scales each axis by its spread across the plotted voices.
+  // Over a group, it is plain Euclidean distance on all of the group's values.
   function neighbors(points, id) {
-    const origin = points.find(point => point.id === id);
-    if (!origin) return [];
-    const spread = key => {
-      const mean = points.reduce((sum, point) => sum + point[key], 0) / points.length;
-      return Math.sqrt(points.reduce((sum, point) => sum + (point[key] - mean) ** 2, 0) / points.length) || 1;
-    };
-    const [sx, sy] = [spread("x"), spread("y")];
-    return points.filter(point => point.id !== id)
-      .map(point => ({ point, distance: Math.hypot((point.x - origin.x) / sx, (point.y - origin.y) / sy) }))
-      .sort((a, b) => a.distance - b.distance)
-      .slice(0, neighborCount);
+    const choice = choices.get(state.near);
+    if (!choice.indices) {
+      const rows = points.map(point => ({ id: point.id, coords: [point.x, point.y] }));
+      return nearest(rows, id, neighborCount, { standardize: true });
+    }
+    return nearest(groupRows(voices.values(), state.passage, choice.indices), id, neighborCount);
   }
 
   function renderDetail(points) {
@@ -130,7 +139,7 @@ export function createExplorer(data, { play, staticClips = null }) {
       return;
     }
     const near = neighbors(points, voice.id);
-    scatter.select(voice.id, near.map(entry => entry.point.id));
+    scatter.select(voice.id, near.map(entry => entry.id));
     const clip = staticClips ? clipFor(voice) : voice.clips[state.passage];
     const head = el("div", undefined, "voice-head");
     const text = el("div");
@@ -143,16 +152,21 @@ export function createExplorer(data, { play, staticClips = null }) {
       controls.append(playButton(voice, "Full reading", full));
     }
     head.append(text, controls);
-    detail.append(head, el("h3", "Nearest on these axes"));
+    const choice = choices.get(state.near);
+    detail.append(head, el("h3", choice.heading));
+    if (!near.length) {
+      detail.append(el("p", `${voiceName(voice.id)} has no values for this distance.`, "panel-note"));
+      return;
+    }
     const list = el("ol", undefined, "ranked");
-    near.forEach(({ point, distance }, index) => {
+    near.forEach(({ id, distance }, index) => {
       const item = el("li");
-      const name = el("button", voiceName(point.id), "link");
+      const name = el("button", voiceName(id), "link");
       name.type = "button";
-      name.onclick = () => choose(point.id);
+      name.onclick = () => choose(id);
       const gap = el("span", distance.toFixed(2), "record");
-      gap.title = "Distance in standard deviations on the visible axes";
-      item.append(el("span", String(index + 1), "rank-number"), name, gap, playButton(voices.get(point.id)));
+      gap.title = choice.note;
+      item.append(el("span", String(index + 1), "rank-number"), name, gap, playButton(voices.get(id)));
       list.append(item);
     });
     detail.append(list);
@@ -162,6 +176,7 @@ export function createExplorer(data, { play, staticClips = null }) {
     xSelect.value = state.x;
     ySelect.value = state.y;
     passageSelect.value = state.passage;
+    nearSelect.value = state.near;
     const [x, y] = [axes.get(state.x), axes.get(state.y)];
     const points = currentPoints();
     scatter.update(points, { x: { id: x.id, label: x.title }, y: { id: y.id, label: y.title } });
@@ -177,6 +192,7 @@ export function createExplorer(data, { play, staticClips = null }) {
   xSelect.addEventListener("change", () => { state.x = xSelect.value; save(); render(); });
   ySelect.addEventListener("change", () => { state.y = ySelect.value; save(); render(); });
   passageSelect.addEventListener("change", () => { state.passage = passageSelect.value; save(); render(); });
+  nearSelect.addEventListener("change", () => { state.near = nearSelect.value; save(); render(); });
   render();
 
   return {

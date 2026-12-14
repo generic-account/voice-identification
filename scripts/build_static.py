@@ -108,11 +108,11 @@ def describe_file(path):
         return {"size": path.stat().st_size, "sha256": file_digest(stream, "sha256").hexdigest()}
 
 
-def build(data, output, bundle, workers, sample_voices=None):
+def build(data, output, bundle, workers, sample_voices=None, explorer=None):
     started = perf_counter()
     prepared = data / "prepared"
     study = data / "explorer" / "clips.json"
-    explorer = data / "explorer" / "voices.json"
+    explorer = explorer or data / "explorer" / "voices.json"
     if not study.is_file():
         raise FileNotFoundError(study)
     if not (prepared / "readings.jsonl").is_file():
@@ -190,6 +190,8 @@ def main():
     parser.add_argument("--bundle", type=Path, help="release archive (default: beside the site)")
     parser.add_argument("--workers", type=int, default=min(8, os.cpu_count() or 1))
     parser.add_argument("--sample-voices", type=int, metavar="N", help="build a sample in data/site-sample")
+    parser.add_argument("--explorer", type=Path,
+                        help="explorer voices file (default: <data-dir>/explorer/voices.json)")
     args = parser.parse_args()
     if args.workers < 1 or (args.sample_voices is not None and args.sample_voices < 2):
         parser.error("use at least one worker and at least two voices for a sample")
@@ -210,7 +212,8 @@ def main():
     fd = os.open(output, os.O_RDONLY)
     try:
         flock(fd, LOCK_EX | LOCK_NB)
-        build(data, output, bundle, args.workers, args.sample_voices)
+        build(data, output, bundle, args.workers, args.sample_voices,
+              args.explorer.resolve() if args.explorer else None)
     finally:
         os.close(fd)
 
