@@ -143,14 +143,23 @@ export function renderPreferences(clips, features, session, playClip, scores) {
     return button;
   }
 
+  const starred = new Set(session.bookmarks.map(entry => entry.voice));
+
   function fill(id, rows) {
     const list = document.getElementById(id);
     list.replaceChildren(...rows.map(row => {
       const item = el("li");
       const record = el("span", `${row.wins}–${row.losses}`, "record");
       record.title = `${row.wins} ${row.wins === 1 ? "win" : "wins"}, ${row.losses} ${row.losses === 1 ? "loss" : "losses"}`;
-      item.append(el("span", String(row.rank), "rank-number"), el("strong", voiceName(row.voice)),
-        record, replay(row.voice));
+      const name = el("strong", voiceName(row.voice));
+      // Stars only mark voices here; they never change the ranking.
+      if (starred.has(row.voice)) {
+        const mark = el("span", " ★", "star-mark");
+        mark.title = "Starred";
+        mark.setAttribute("aria-label", "starred");
+        name.append(mark);
+      }
+      item.append(el("span", String(row.rank), "rank-number"), name, record, replay(row.voice));
       return item;
     }));
   }

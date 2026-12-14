@@ -90,6 +90,7 @@ progress::-moz-progress-bar { background: var(--accent); }
 }
 .ranked button { padding: .1rem .6rem; }
 .record { color: var(--muted); font-variant-numeric: tabular-nums; }
+.star-mark { font-weight: normal; }
 
 .ranked li:first-child { border-top: 1px solid var(--rule); }
 .rank-number, .record { font-variant-numeric: tabular-nums; }
