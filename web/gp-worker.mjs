@@ -1,7 +1,7 @@
 // Module worker protocol. Each request has an id and receives { id, revision, result }
 // or { id, revision, error }. Revisions are nonnegative integers supplied by the caller.
 //
-// init: { pcs, n, d, options?, strategy?, revision? } (revision defaults to 0, empty history).
+// init: { pcs, n, d, raw?, rawNames?, options?, strategy?, revision? } (revision defaults to 0, empty history).
 //   strategy: a pair-picking config (web/acquire.mjs parseStrategy: Python's Strategy fields,
 //   or a FINALISTS name). Its model_options seed the model options; `options` override them.
 // comparisons: { revision, comparisons } (complete history, oldest comparison first)
@@ -39,7 +39,7 @@ class RefitClient extends GpClient {
 
 // Score a prefix in this worker (slower for the listener: it blocks pair queries).
 export function selectRefitHere(inputs, comparisons) {
-  const model = new GpModel(new GpSpace(inputs.pcs, inputs.n, inputs.d), inputs.options);
+  const model = new GpModel(new GpSpace(inputs.pcs, inputs.n, inputs.d, inputs), inputs.options);
   for (const comparison of comparisons) model._record(...comparison);
   return model._selectRefit();
 }
@@ -218,13 +218,14 @@ export function createGpMessageHandler(post, createRefitter = createWorkerRefitt
         validateRevision(nextRevision);
         const strategy = message.strategy === undefined ? null : parseStrategy(message.strategy);
         const { pcs, n, d } = message;
-        const space = new GpSpace(pcs, n, d);
         const options = { evidence: "ep", ...strategy?.modelOptions, ...message.options };
+        const rawInputs = options.inputs === "pc10+raw" ? { raw: message.raw, rawNames: message.rawNames } : {};
+        const space = new GpSpace(pcs, n, d, rawInputs);
         const defaultLag = options.lapse === "fit" || options.retryUnconverged ? 0 : DEFAULT_REFIT_LAG;
         const { refit_lag = defaultLag, refitLag = refit_lag } = options;
         const next = new GpModel(space, { ...options, refitLag });
         const geometry = new PoolGeometry(pcs, space.n, space.d);
-        pool = { pcs, n, d, options: next.options };
+        pool = { pcs, n, d, ...rawInputs, options: next.options };
         refitter = createRefitter(pool);
         model = next;
         rules.strategy = strategy;

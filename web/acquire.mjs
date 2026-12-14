@@ -49,13 +49,25 @@ export const FINALISTS = Object.freeze({
     name: "mv-f0.3-b2+ep", model: "gp", rule: "maxvar", epsilon: 0.15,
     rule_options: { maxvar: { top_fraction: 0.3, beta: 2.0 } }, model_options: { evidence: "ep" },
   }),
+  "mv-f0.3-b2+ep-raw": Object.freeze({
+    name: "mv-f0.3-b2+ep-raw", model: "gp", rule: "maxvar", epsilon: 0.15,
+    rule_options: { maxvar: { top_fraction: 0.3, beta: 2.0 } }, model_options: { evidence: "ep", inputs: "pc10+raw" },
+  }),
   "mix-bald50-modes50-w40+ep": Object.freeze({
     name: "mix-bald50-modes50-w40+ep", model: "gp", rule: "mix", epsilon: 0.15,
     rule_options: { warmup: 40, mix: { bald: 0.5, modes: 0.5 } }, model_options: { evidence: "ep" },
   }),
+  "mix-bald50-modes50-w40+ep-raw": Object.freeze({
+    name: "mix-bald50-modes50-w40+ep-raw", model: "gp", rule: "mix", epsilon: 0.15,
+    rule_options: { warmup: 40, mix: { bald: 0.5, modes: 0.5 } }, model_options: { evidence: "ep", inputs: "pc10+raw" },
+  }),
   "tt-b0.5-e0.15-cov+ep": Object.freeze({
     name: "tt-b0.5-e0.15-cov+ep", model: "gp", rule: "top-two-thompson", epsilon: 0.15,
     rule_options: { explore: "coverage", "top-two-thompson": { beta: 0.5 } }, model_options: { evidence: "ep" },
+  }),
+  "tt-b0.5-e0.15-cov+ep-raw": Object.freeze({
+    name: "tt-b0.5-e0.15-cov+ep-raw", model: "gp", rule: "top-two-thompson", epsilon: 0.15,
+    rule_options: { explore: "coverage", "top-two-thompson": { beta: 0.5 } }, model_options: { evidence: "ep", inputs: "pc10+raw" },
   }),
 });
 
@@ -249,6 +261,12 @@ export class PosteriorView {
   // GpSpace.kernelEntry computes it, with the inner product shared by distance and linear part.
   _kernelLower(C) {
     const { n, space, w } = this;
+    if (w.split !== undefined) {
+      for (let i = 0; i < n; i++) {
+        for (let j = 0; j <= i; j++) C[i * n + j] = space.kernelEntry(i, j, w);
+      }
+      return;
+    }
     const { x, squared, trace, d } = space;
     const lengthDistance = w.length * space.medianDistance;
     for (let i = 0; i < n; i++) {
@@ -365,8 +383,8 @@ export class PosteriorView {
 
   // Cholesky factor of the prior K + 1e-8·mean(diag K)·I, row-major lower (prior_root).
   priorRoot() {
-    const { scale, length, nugget, linear } = this.hyper;
-    const key = JSON.stringify([scale, length, nugget, linear]);
+    const { scale, length, nugget, linear, split } = this.hyper;
+    const key = JSON.stringify([scale, length, nugget, linear, ...(split === undefined ? [] : [split])]);
     return this.roots.get(key, () => {
       const { n } = this;
       const K = new Float64Array(n * n);

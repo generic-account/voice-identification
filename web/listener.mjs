@@ -1,3 +1,4 @@
+import { FINALISTS } from "./acquire.mjs";
 import { nextPair } from "./pairs.mjs";
 import { GpClient } from "./gp-client.mjs";
 import { clipsForPair, LISTENER_STRATEGY, prepareTrial } from "./gp-listener.mjs";
@@ -225,7 +226,10 @@ async function startGp() {
     }
     const { pcs, n, d } = pool;
     gp = new GpClient();
-    await gp.init({ pcs, n, d, strategy: LISTENER_STRATEGY });
+    const strategy = FINALISTS[LISTENER_STRATEGY] ?? LISTENER_STRATEGY;
+    const rawInputs = strategy.model_options?.inputs === "pc10+raw"
+      ? { raw: pool.raw, rawNames: pool.rawNames } : {};
+    await gp.init({ pcs, n, d, ...rawInputs, strategy: LISTENER_STRATEGY });
   } catch (error) {
     gp?.close();
     gp = null;

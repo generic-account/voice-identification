@@ -262,6 +262,38 @@ test("worker restore and replacement match replay with overlapping refits", asyn
   assert.deepEqual((await ask(restore, "mean")).result, replacement.posterior.mean);
 });
 
+test("raw finalist uses the mixed kernel through refit selection, restore and rule covariance", async () => {
+  const raw = Float64Array.of(2, 4, 0, -1, 1, -2, -1, 2, -2, 0);
+  const rawNames = ["Loudness, mean", "Pitch"];
+  const strategy = "tt-b0.5-e0.15-cov+ep-raw";
+  const options = { refit_lag: 3 };
+  const init = { type: "init", pcs, raw, rawNames, strategy, options };
+  let selections = 0;
+  const send = harness(inputs => {
+    const refitter = localRefitter(inputs);
+    return { ...refitter, select(...args) { selections++; return refitter.select(...args); } };
+  });
+  const restore = harness();
+  assert.equal((await send(init)).error, undefined);
+  assert.equal((await restore(init)).error, undefined);
+  const space = new GpSpace(pcs, pcs.length, undefined, { raw, rawNames });
+  const model = new GpModel(space, { ...options, evidence: "ep", inputs: "pc10+raw" });
+  for (const count of [5, 10, 13, history.length]) {
+    for (const comparison of history.slice(model.T, count)) model.add(...comparison);
+    assert.equal((await send({ type: "comparisons", comparisons: history.slice(0, count), revision: count })).error,
+      undefined);
+  }
+  assert.equal(selections, 2);
+  assert.equal((await restore({ type: "comparisons", comparisons: history, revision: 1 })).error, undefined);
+  for (const handle of [send, restore]) {
+    assert.deepEqual((await handle({ type: "query", query: "hyper" })).result, model.hyper);
+    assert.deepEqual((await handle({ type: "query", query: "mean" })).result, model.posterior.mean);
+  }
+  const modelCov = model.posterior.covariance([0, 1, 2, 3, 4]);
+  const viewCov = new PosteriorView(model).covariance();
+  for (let i = 0; i < modelCov.length; i++) assert.ok(Math.abs(modelCov[i] - viewCov[i]) < 1e-12);
+});
+
 test("a failed refit leaves the committed revision readable and can be retried", async () => {
   let fail;
   let attempts = 0;

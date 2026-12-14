@@ -28,7 +28,7 @@ from scipy.special import log_ndtr, ndtr
 
 from bench import model as gp
 from bench.ep import fit_ep
-from bench.voices import load_pool
+from bench.voices import load_pool, normal_scores, standardize
 
 FIXTURES = Path("tests/fixtures")
 CHECKPOINTS = (3, 9, 10, 15, 20, 30, 37, 45, 60, 64)
@@ -124,15 +124,16 @@ def grid(kernels, model):
     """The discrete refit grid in Model._refit_options evaluation order."""
     options = model.options
     lapses = options["lapses"] if options["lapse"] == "fit" else (model._lapse_now,)
+    extra = {"split": 0.5} if options["inputs"] == "pc10+raw" else {}
     out = []
     for shape in kernels.shapes("gp"):
         for scale, lapse in product(gp.SCALES, lapses):
-            out.append({"lapse": float(lapse), "linear": gp.LINEAR_SHARE, **shape, "scale": scale})
+            out.append({"lapse": float(lapse), "linear": gp.LINEAR_SHARE, **extra, **shape, "scale": scale})
     return out
 
 
-def run_case(name, pcs, options, comparisons, checkpoints, pair_seed):
-    kernels = gp.Kernels(pcs)
+def run_case(name, pcs, options, comparisons, checkpoints, pair_seed, *, raw=None, raw_names=None):
+    kernels = gp.Kernels(pcs, raw, raw_names=raw_names)
     model = gp.Model(kernels, "gp", **options)
     pf, ps = fixed_pairs(len(pcs), pair_seed)
     sub = np.array([v for v in COVARIANCE_VOICES if v < len(pcs)])
@@ -290,6 +291,39 @@ def synthetic():
         ]))
 
 
+def synthetic_raw(pcs):
+    rng = np.random.default_rng(123)
+    measurements = np.round(rng.normal(size=(len(pcs), 16)), 1)  # include ties
+    raw_names = ["Loudness, mean", *[f"Measurement {i}" for i in range(1, measurements.shape[1])]]
+    raw = standardize(np.column_stack([normal_scores(column) for column in measurements.T]))
+    rows = np.column_stack([pcs, measurements]).tolist()
+    axes = ([dict(group="PCA", label=f"PC{i + 1}") for i in range(pcs.shape[1])]
+            + [dict(group="Measurements", label=name) for name in raw_names])
+    voices = [dict(id=str(i), values={"rainbow" if i % 2 else "grandfather": row})
+              for i, row in enumerate(rows)]
+    voices.insert(1, dict(id="missing", values={"grandfather": [None, *rows[0][1:]], "rainbow": rows[0]}))
+    options = dict(lapse=0.04, evidence="ep", inputs="pc10+raw")
+    comparisons = make_comparisons(pcs, 64, seed=23)
+    cases = [
+        run_case("small-pc10+raw-ep", pcs, options, comparisons, CHECKPOINTS, pair_seed=113,
+                 raw=raw, raw_names=raw_names),
+        run_case("small-pc10+raw-ep-lag-3", pcs, {**options, "refit_lag": 3}, comparisons[:23],
+                 range(1, 24), pair_seed=114, raw=raw, raw_names=raw_names),
+    ]
+    write(FIXTURES / "gp-parity-raw.json", dict(
+        source="bench/export_parity.py", explorer=dict(axes=axes, voices=voices),
+        raw=raw.tolist(), raw_names=raw_names, cases=cases))
+
+
+def real_raw(voices, out):
+    pool = load_pool(voices)
+    case = run_case("real-pc10+raw-ep", pool.pcs, dict(lapse=0.04, evidence="ep", inputs="pc10+raw"),
+                    make_comparisons(pool.pcs, 100, seed=5), (100,), pair_seed=110,
+                    raw=pool.raw, raw_names=pool.raw_names)
+    write(Path(out), dict(ids=pool.ids, pcs=pool.pcs.tolist(), raw=pool.raw.tolist(),
+                          raw_names=pool.raw_names, cases=[case]))
+
+
 def real(voices, out, lag=None):
     pool = load_pool(voices)
     pcs = pool.pcs
@@ -308,16 +342,23 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--voices", help="real voices.json: write a real-pool reference to --out")
     parser.add_argument("--out", help="output path for --voices (outside the repo; never commit it)")
+    parser.add_argument("--raw", action="store_true", help="export only real-pool pc10+raw parity")
     parser.add_argument("--refit-lag", type=int, help="export only a lagged real-pool EP case")
     args = parser.parse_args()
     if args.refit_lag is not None and (not args.voices or args.refit_lag < 1):
         parser.error("--refit-lag needs --voices and a positive integer")
+    if args.raw and (not args.voices or args.refit_lag is not None):
+        parser.error("--raw needs --voices and cannot be combined with --refit-lag")
     if args.voices:
         if not args.out:
             parser.error("--voices needs --out")
-        real(args.voices, args.out, args.refit_lag)
+        if args.raw:
+            real_raw(args.voices, args.out)
+        else:
+            real(args.voices, args.out, args.refit_lag)
     else:
         synthetic()
+        synthetic_raw(small_pool())
 
 
 if __name__ == "__main__":

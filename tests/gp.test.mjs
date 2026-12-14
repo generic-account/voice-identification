@@ -9,7 +9,7 @@ import {
   likelihoodTerms, logNdtr, makeRng, ndtr, observedHalfLogdet, refitScore, retryMode, LinAlgError,
 } from "../web/gp.mjs";
 import { poolFromVoices, votesToComparisons } from "../web/voices-model.mjs";
-import { TOLERANCE, compareCase, maxRelative, spaceFromRows } from "./gp-parity.mjs";
+import { TOLERANCE, compareCase, maxAbsolute, maxRelative, spaceFromRows } from "./gp-parity.mjs";
 
 const fixture = name => {
   const url = new URL(`fixtures/${name}`, import.meta.url);
@@ -84,6 +84,23 @@ for (const name of ["gp-parity-small.json", "gp-parity-shaped.json"]) {
     }
   });
 }
+
+test("pc10+raw pool, refits and lagged posterior match Python", () => {
+  const data = fixture("gp-parity-raw.json");
+  const pool = poolFromVoices(data.explorer);
+  assert.deepEqual(pool.ids, data.raw.map((_, i) => String(i)));
+  assert.deepEqual(pool.rawNames, data.raw_names);
+  assert.ok(maxAbsolute(pool.raw, data.raw.flat()) < 1e-12);
+  const space = new GpSpace(pool.pcs, pool.n, pool.d, pool);
+  for (const testCase of data.cases) {
+    const result = compareCase(space, testCase);
+    assert.deepEqual(result.mismatches, [], testCase.name);
+    assert.ok(result.meanAbsolute < 1e-9, `${testCase.name}: mean absolute error ${result.meanAbsolute}`);
+    for (const [quantity, error] of Object.entries(result.errors)) {
+      assert.ok(error < TOLERANCE, `${testCase.name}: ${quantity} relative error ${error}`);
+    }
+  }
+});
 
 test("the negative-curvature fixture exercises the signed factorization", () => {
   const testCase = fixture("gp-parity-small.json").cases.find(c => c.name.startsWith("negative-curvature"));

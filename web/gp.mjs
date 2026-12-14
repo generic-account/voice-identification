@@ -15,11 +15,13 @@
 //   choosing by argmax (Model._refit_options, discrete path).
 //
 // Not ported yet: the pilot's legacy path (Model(kernels, "gp") with no options), BMA, ARD,
-// learn_mix, additive kernels and raw inputs. Each has a marked extension point below.
+// learn_mix, additive kernels and other input layouts. Each has a marked extension point below.
 //
 // Cost: an update is O(n·T + T³), and a refit is O(m² + n·T + candidates · T³), where m is the
 // number of compared voices. No n × n matrix is ever stored. Kernel entries are computed from
 // the n × d inputs when needed, and pair variances use a lazily built n × T factor, as in Python.
+
+import { standardize } from "./standardize.mjs";
 
 export const MODEL_LAPSE = 0.04;
 export const LINEAR_SHARE = 0.2;
@@ -653,14 +655,33 @@ export function retryMode(Kg, y, initial, lapse, workspace) {
 
 // ---- inputs and kernels -----------------------------------------------------------------------
 
-// The pool's model inputs: centered components, plus the scalars that set the kernel units
-// (Kernels.__init__ and Block for "pc10"). Kernel entries are computed on demand.
-//
-// Extension point (raw inputs, "pc10+raw", ARD, additive): add further blocks with their own
-// centered x, linear normalizer and median distance, and let unitEntry/unitBlock combine them
-// with block weights the way Model._unit does.
+// Absolute loudness labels excluded by bench/model.py Kernels.
+const LEVEL_LABELS = new Set([
+  "Loudness, mean", "Loudness, 20th percentile", "Loudness, median",
+  "Loudness, 80th percentile", "Loudness, 20–80 range", "Loudness, rising slope",
+  "Loudness, rising slope variation", "Loudness, falling slope",
+  "Loudness, falling slope variation", "Equivalent sound level (dB)",
+]);
+
+function rawBlock(raw, rawNames, n) {
+  const d = raw.length / n;
+  if (!(raw instanceof Float64Array) || !Number.isInteger(d) || d < 1 || !raw.every(Number.isFinite)) {
+    throw new Error("raw must contain one row per voice and at least one measurement");
+  }
+  if (rawNames != null && rawNames.length !== d) {
+    throw new Error("rawNames must contain one label per raw measurement");
+  }
+  const keep = Array.from({ length: d }, (_, k) => k)
+    .filter(k => !LEVEL_LABELS.has(rawNames?.[k]));
+  if (!keep.length) throw new Error("raw must contain a measurement independent of absolute loudness");
+  const values = new Float64Array(n * keep.length);
+  for (let i = 0; i < n; i++) keep.forEach((k, j) => { values[i * keep.length + j] = raw[i * d + k]; });
+  return new GpSpace(standardize(values, n, keep.length), n, keep.length);
+}
+
+// Each block has its own centered inputs, median distance and linear normalization.
 export class GpSpace {
-  constructor(pcs, n = pcs.length, d = undefined) {
+  constructor(pcs, n = pcs.length, d = undefined, { raw, rawNames } = {}) {
     // pcs: array of rows, or a row-major Float64Array with n and d given.
     if (!(pcs instanceof Float64Array)) {
       if (!Array.isArray(pcs) || !pcs.length || n !== pcs.length) throw new TypeError("invalid PCA rows");
@@ -705,6 +726,7 @@ export class GpSpace {
     if (median === 0) median = 1.0;
     this.medianDistance = median;
     this.lengths = LENGTHS;
+    this.rawBlock = raw == null ? null : rawBlock(raw, rawNames, n);
   }
 
   innerProduct(i, j) {
@@ -728,23 +750,37 @@ export class GpSpace {
   static weights(hyper) {
     const wNugget = hyper.nugget;
     const wLinear = hyper.linear ?? LINEAR_SHARE;
-    return { wMatern: 1 - wNugget - wLinear - 0.0, wLinear, wNugget,
+    const weights = { wMatern: 1 - wNugget - wLinear - 0.0, wLinear, wNugget,
       length: hyper.length, scale2: hyper.scale ** 2 };
+    if (hyper.split !== undefined) weights.split = hyper.split;
+    return weights;
   }
 
-  unitFrom(distance, linear, same, w, lengthDistance) {
-    const r = SQRT5 * distance / lengthDistance;
-    const matern = (1 + r + r * r / 3) * Math.exp(-r);
+  unitFrom(distance, linear, same, w, lengthDistance, rawDistance, rawLinear, rawLengthDistance) {
+    let matern = matern52(distance, lengthDistance);
+    if (w.split !== undefined) {
+      matern = w.split * matern + (1 - w.split) * matern52(rawDistance, rawLengthDistance);
+      linear = w.split * linear + (1 - w.split) * rawLinear;
+    }
     const value = w.wMatern * matern + w.wLinear * linear;
     return same ? value + w.wNugget : value;
   }
 
   unitEntry(i, j, w) {
+    if (w.split !== undefined) {
+      const raw = this.rawBlock;
+      return this.unitFrom(this.distance(i, j), this.linear(i, j), i === j, w,
+        w.length * this.medianDistance, raw.distance(i, j), raw.linear(i, j), w.length * raw.medianDistance);
+    }
     return this.unitFrom(this.distance(i, j), this.linear(i, j), i === j, w, w.length * this.medianDistance);
   }
 
   // Prior covariance column K[:, j] for the setting `w`.
   kernelColumn(j, w, out = new Float64Array(this.n)) {
+    if (w.split !== undefined) {
+      for (let i = 0; i < this.n; i++) out[i] = this.kernelEntry(i, j, w);
+      return out;
+    }
     const lengthDistance = w.length * this.medianDistance;
     for (let i = 0; i < this.n; i++) {
       out[i] = w.scale2 * this.unitFrom(this.distance(i, j), this.linear(i, j), i === j, w, lengthDistance);
@@ -757,10 +793,15 @@ export class GpSpace {
   }
 }
 
+function matern52(distance, lengthDistance) {
+  const r = SQRT5 * distance / lengthDistance;
+  return (1 + r + r * r / 3) * Math.exp(-r);
+}
+
 // ---- comparisons in compared-voice space (_Data) -------------------------------------------------
 
 class CompareData {
-  constructor(space, first, second) {
+  constructor(space, first, second, mixed) {
     const index = [...new Set([...first, ...second])].sort((p, q) => p - q);
     const position = new Map(index.map((voice, i) => [voice, i]));
     this.index = index;
@@ -770,8 +811,15 @@ class CompareData {
     // Distances and linear kernel among the compared voices, shared by every grid setting.
     this.distance = new Float64Array(m * m);
     this.linear = new Float64Array(m * m);
+    const raw = mixed ? space.rawBlock : null;
+    this.rawDistance = raw && new Float64Array(m * m);
+    this.rawLinear = raw && new Float64Array(m * m);
     for (let i = 0; i < m; i++) {
       for (let j = 0; j < m; j++) {
+        if (raw) {
+          this.rawDistance[i * m + j] = raw.distance(index[i], index[j]);
+          this.rawLinear[i * m + j] = raw.linear(index[i], index[j]);
+        }
         this.distance[i * m + j] = space.distance(index[i], index[j]);
         this.linear[i * m + j] = space.linear(index[i], index[j]);
       }
@@ -784,10 +832,13 @@ class CompareData {
     const m = this.index.length;
     const T = this.pf.length;
     const lengthDistance = w.length * this.space.medianDistance;
+    const rawLengthDistance = w.length * (this.space.rawBlock?.medianDistance ?? 1);
     const U = new Float64Array(m * m);
     for (let i = 0; i < m; i++) {
       for (let j = 0; j < m; j++) {
-        U[i * m + j] = this.space.unitFrom(this.distance[i * m + j], this.linear[i * m + j], i === j, w, lengthDistance);
+        const at = i * m + j;
+        U[at] = this.space.unitFrom(this.distance[at], this.linear[at], i === j, w, lengthDistance,
+          this.rawDistance?.[at], this.rawLinear?.[at], rawLengthDistance);
       }
     }
     const UA = new Float64Array(m * T);   // U[:, pf] − U[:, ps]
@@ -1033,9 +1084,10 @@ export class GpModel {
     ard = false, learn_mix = false, learnMix = learn_mix, additive = false, inputs = "pc10",
     retryUnconverged = false, refit_lag = 0, refitLag = refit_lag } = {}) {
     if (average !== "argmax") throw new Error("only average = 'argmax' is ported (BMA: see refit)");
-    if (ard || learnMix || additive || inputs !== "pc10") {
-      throw new Error("ard, learnMix, additive and non-pc10 inputs are not ported yet");
+    if (ard || learnMix || additive || !["pc10", "pc10+raw"].includes(inputs)) {
+      throw new Error("ard, learnMix, additive and inputs other than pc10 or pc10+raw are not ported yet");
     }
+    if (inputs === "pc10+raw" && !space.rawBlock) throw new Error("pc10+raw needs the raw measurements");
     if (typeof lapse === "string" ? lapse !== "fit" : !validLapse(lapse)) throw new Error(`invalid lapse ${lapse}`);
     if (!["ep", "hessian", "fisher"].includes(evidence)) throw new Error(`invalid evidence ${evidence}`);
     if (evidence === "ep" && lapse === "fit") throw new Error("EP needs a fixed lapse");
@@ -1048,6 +1100,7 @@ export class GpModel {
       throw new Error("refitLag requires a fixed lapse and the benchmark's grid scoring");
     }
     this.options = { lapse, evidence, lapses, average, retryUnconverged, refitLag };
+    if (inputs === "pc10+raw") this.options.inputs = inputs;
     this.evidence = evidence;
     this.evidenceFallbacks = 0;
     this.first = [];
@@ -1059,7 +1112,7 @@ export class GpModel {
     let lapseNow = lapse === "fit" ? MODEL_LAPSE : lapse;
     if (lapse === "fit" && !lapses.includes(lapseNow)) lapseNow = lapses[0];
     this._lapseNow = lapseNow;
-    this._setHyper({ ...DEFAULT_HYPER, lapse: lapseNow, linear: LINEAR_SHARE });
+    this._setHyper({ ...DEFAULT_HYPER, ...this._extrasStart() });
     this._capacity = 0;
     this.KA = new Float64Array(0);
     this.posterior = this._posterior(null, "fisher");
@@ -1162,11 +1215,15 @@ export class GpModel {
     this.posterior = this._posterior(this.posterior.a, "fisher");
   }
 
-  // Candidate settings for a refit, in Python's evaluation order (lapse innermost, so each
-  // geometry is built once). Extension point: additive and split axes go outside the shapes,
-  // and the continuous stage (ARD, learn_mix) replaces this grid with a profile plus L-BFGS.
-  *refitCandidates() {
+  _extrasStart() {
     const start = { lapse: this._lapseNow, linear: LINEAR_SHARE };
+    if (this.options.inputs === "pc10+raw") start.split = 0.5;
+    return start;
+  }
+
+  // Python evaluates lapse innermost, so each kernel geometry is built once.
+  *refitCandidates() {
+    const start = this._extrasStart();
     const lapses = this.options.lapse === "fit" ? this.options.lapses : [start.lapse];
     for (const length of this.space.lengths) {
       for (const nugget of NUGGETS) {
@@ -1193,7 +1250,7 @@ export class GpModel {
       timing[name] += now - tick;
       tick = now;
     };
-    const data = new CompareData(this.space, this.first, this.second);
+    const data = new CompareData(this.space, this.first, this.second, this.options.inputs === "pc10+raw");
     const candidates = [];
     const workspace = modeWorkspace(T);
     const Kg = new Float64Array(T * T);

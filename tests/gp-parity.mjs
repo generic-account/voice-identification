@@ -17,6 +17,16 @@ export function maxRelative(js, py) {
   return worst;
 }
 
+export function maxAbsolute(js, py) {
+  if (js.length !== py.length) return Infinity;
+  let worst = 0;
+  for (let i = 0; i < py.length; i++) {
+    const error = Math.abs(js[i] - py[i]);
+    worst = Math.max(worst, Number.isFinite(error) ? error : Infinity);
+  }
+  return worst;
+}
+
 export function sameHyper(js, py) {
   const keys = Object.keys(py).sort();
   return JSON.stringify(Object.keys(js).sort()) === JSON.stringify(keys) && keys.every(key => js[key] === py[key]);
@@ -32,6 +42,7 @@ export function compareCase(space, testCase) {
   const model = new GpModel(space, options);
   const errors = { mean: 0, pairVariance: 0, choiceProbability: 0, covariance: 0, evidence: 0, candidates: 0 };
   const mismatches = [];
+  let meanAbsolute = 0;
   const [pf, ps] = testCase.pairs;
   const sub = testCase.covariance_voices;
   const byT = new Map(testCase.checkpoints.map(point => [point.T, point]));
@@ -53,6 +64,7 @@ export function compareCase(space, testCase) {
       errors[name] = Math.max(errors[name], maxRelative(js, py));
     };
     track("mean", post.mean, point.mean);
+    meanAbsolute = Math.max(meanAbsolute, maxAbsolute(post.mean, point.mean));
     track("pairVariance", post.pairVariance(pf, ps), point.pair_variance);
     track("choiceProbability", post.choiceProbability(pf, ps), point.choice_probability);
     track("covariance", post.covariance(sub), point.covariance.flat());
@@ -84,5 +96,5 @@ export function compareCase(space, testCase) {
       mismatches.push(`${testCase.name}: refit application counts differ`);
     }
   }
-  return { name: testCase.name, errors, mismatches, checkpoints: testCase.checkpoints.length };
+  return { name: testCase.name, errors, mismatches, meanAbsolute, checkpoints: testCase.checkpoints.length };
 }

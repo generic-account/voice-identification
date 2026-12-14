@@ -2,6 +2,7 @@
 //
 //   node scripts/time_gp.mjs [data/explorer/voices.json]
 //
+// Pass --raw-compare after voices.json to compare pc10 and pc10+raw EP at T=100 and 200.
 // Uses the real pool when the file exists, else a synthetic 857 × 10 pool shaped like it.
 // Prints timings and memory only, never voice data.
 import { existsSync, readFileSync } from "node:fs";
@@ -10,17 +11,21 @@ import { poolFromVoices } from "../web/voices-model.mjs";
 
 const voicesPath = process.argv[2] ?? "data/explorer/voices.json";
 const methods = process.argv.slice(3); // optional evidence names to time a subset
-const SIZES = [50, 100, 200, 400];
+const rawCompare = methods.includes("--raw-compare");
+const SIZES = rawCompare ? [100, 200] : [50, 100, 200, 400];
 const rng = makeRng("time-gp");
 let pcs;
 let n;
 let d = 10;
 let source;
+let rawInputs;
 if (existsSync(voicesPath)) {
   const pool = poolFromVoices(JSON.parse(readFileSync(voicesPath, "utf8")));
   ({ pcs, n, d } = pool);
+  if (rawCompare) rawInputs = pool;
   source = `real pool (${voicesPath})`;
 } else {
+  if (rawCompare) throw new Error("--raw-compare requires voices.json");
   n = 857;
   const shares = [0.23, 0.11, 0.07, 0.07, 0.05, 0.04, 0.035, 0.03, 0.025, 0.02];
   pcs = new Float64Array(n * d);
@@ -34,7 +39,7 @@ const median = values => [...values].sort((a, b) => a - b)[values.length >> 1];
 const MB = bytes => `${(bytes / 2 ** 20).toFixed(2)} MB`;
 
 let started = now();
-const space = new GpSpace(pcs, n, d);
+const space = new GpSpace(pcs, n, d, rawInputs);
 console.log(`${source}: n = ${n}. Space (centering + median distance): ${ms(now() - started)}.`);
 
 // A taste on the first and third components, plus a bump, with probit noise.
@@ -47,10 +52,12 @@ for (let t = 0; t <= Math.max(...SIZES); t++) {
   comparisons.push([i, j, taste[i] - taste[j] + rng.normal() > 0]);
 }
 
-for (const options of [{ lapse: 0.04, evidence: "fisher" }, { lapse: "fit", evidence: "hessian" },
-  { lapse: 0.04, evidence: "ep" }]) {
-  if (methods.length && !methods.includes(options.evidence)) continue;
-  console.log(`\nlapse ${options.lapse}, evidence ${options.evidence}`);
+const ep = { lapse: 0.04, evidence: "ep" };
+const configurations = rawCompare ? [ep, { ...ep, inputs: "pc10+raw" }]
+  : [{ lapse: 0.04, evidence: "fisher" }, { lapse: "fit", evidence: "hessian" }, ep];
+for (const options of configurations) {
+  if (!rawCompare && methods.length && !methods.includes(options.evidence)) continue;
+  console.log(`\ninputs ${options.inputs ?? "pc10"}, lapse ${options.lapse}, evidence ${options.evidence}`);
   console.log("T | update | refit (candidates: kernel / mode / evidence / posterior) | V for pair variances | "
     + `${n - 1} pair variances | 50-voice covariance + 100 draws | compared voices | KA + V memory`);
   if (options.evidence === "ep") console.log("EP breakdown below each row: prior support / sequential sites / sweep rebuild.");
@@ -106,5 +113,6 @@ for (const options of [{ lapse: 0.04, evidence: "fisher" }, { lapse: "fit", evid
 
 const memory = process.memoryUsage();
 console.log(`\nprocess: heap ${MB(memory.heapUsed)}, array buffers ${MB(memory.arrayBuffers)}`);
-console.log(`Inputs held by the space: ${MB(space.x.byteLength + space.squared.byteLength)} `
+console.log(`Inputs held by the space: ${MB(space.x.byteLength + space.squared.byteLength
+  + (space.rawBlock ? space.rawBlock.x.byteLength + space.rawBlock.squared.byteLength : 0))} `
   + "(no n × n kernel matrices are cached).");
