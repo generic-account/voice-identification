@@ -171,6 +171,46 @@ with learn_mix and with raw+learn_mix; mv on EP and tt with raw inputs, each wit
 to measure the browser's delayed refits; and random. All 10 families, 4 noise levels, confirm
 reps 0–5, in three Colab shards (`round2-final-{a,b,c}.toml`).
 
+Shard b ran on GCE after a Colab upload failure. Shard a's last two tasks also ran on GCE
+(`round2-final-a-tail.toml`), so that shard would finish inside its 4-hour limit. Results:
+`data/bench/round2/final.jsonl`, with summaries `final-summary.{json,md}` (reference random) and
+`final-vs-mixraw.md` (reference mix+raw). Composite is the mean over shortlist variants at 100,
+200 and 400 comparisons; the other columns are at 400.
+
+| Strategy | Composite | Accuracy | Worst family | Liked areas (kNN-20) |
+|---|---|---|---|---|
+| mix-bald50-modes50-w40+ep-rawmix | 0.768 | 1.011 | 0.863 | 0.74 |
+| **mix-bald50-modes50-w40+ep-raw** | **0.765** | **0.994** | **0.867** | **0.74** |
+| tt-b0.5-e0.15-cov+ep-rawmix | 0.756 | 0.980 | 0.822 | 0.70 |
+| tt-b0.5-e0.15-cov+ep-raw-lag18 | 0.754 | 0.969 | 0.801 | 0.68 |
+| tt-b0.5-e0.15-cov+ep-raw | 0.750 | 0.971 | 0.815 | 0.61 |
+| mix-bald50-modes50-w40+ep | 0.732 | 0.905 | 0.810 | 0.76 |
+| mv-f0.3-b2+ep-raw | 0.729 | 1.000 | 0.815 | 0.58 |
+| mix-bald50-modes50-w40+ep-mix | 0.728 | 0.910 | 0.836 | 0.73 |
+| tt-b0.5-e0.15-cov+ep | 0.721 | 0.887 | 0.776 | 0.62 |
+| tt-b0.5-e0.15-cov+ep-mix | 0.719 | 0.895 | 0.782 | 0.64 |
+| mv-f0.3-b2+ep | 0.711 | 0.920 | 0.826 | 0.57 |
+| mv-f0.3-b2+ep-lag18 | 0.708 | 0.922 | 0.775 | 0.60 |
+| random | 0.676 | 0.916 | 0.796 | 0.44 |
+
+Paired against mix+raw at 400 (216 listeners; 42 with several liked areas; 95% bootstrap):
+- mv on EP, the provisional page rule: accuracy −0.075 [−0.095, −0.055], liked areas −0.167
+  [−0.273, −0.055], kNN-20 regret +0.051 [+0.030, +0.071].
+- tt with raw inputs: accuracy −0.024 [−0.040, −0.008], liked areas −0.134 [−0.211, −0.049].
+- mix on PCs only: accuracy −0.089 [−0.110, −0.070], liked areas level.
+- random: accuracy −0.078, liked areas −0.304 [−0.423, −0.189], regret +0.081.
+- mix with raw+learn_mix: accuracy +0.017 [+0.004, +0.029], kNN-20 regret −0.017
+  [−0.034, −0.002], liked areas level. This is the only strategy ahead of mix+raw.
+
+Raw inputs help every rule here too. With the mix rule they keep its liked-areas score, so the
+round-4 coverage loss does not apply to it. A refit lag of 18 has no measurable cost: −0.003
+composite for mv and +0.004 for tt+raw, and accuracy is level within the intervals.
+
+**Decision.** The listener uses `mix-bald50-modes50-w40+ep-raw` with refit lag 18 and the kNN-20
+shortlist. It is level with the best on worst family and liked areas, and it is ported. The
+small gain from learn_mix needs its continuous refit stage ported first; that is the next
+browser step.
+
 ### Delayed refit application
 
 Set `model_options.refit_lag` in a benchmark strategy config. The benchmark defaults to zero

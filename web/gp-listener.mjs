@@ -1,8 +1,9 @@
 import { compareKey, hash, playlistTasks } from "./pairs.mjs";
 import { speakerId, votesToComparisons } from "./voices-model.mjs";
 
-// Round 2 finalist. See docs/research/search-round-2.md.
-export const LISTENER_STRATEGY = "mv-f0.3-b2+ep";
+// Winner of the round-2 final comparison (confirm seeds, 400 comparisons). See
+// docs/research/search-round-2.md.
+export const LISTENER_STRATEGY = "mix-bald50-modes50-w40+ep-raw";
 
 function taskClips(clips, pool, task, hidden) {
   const groups = new Map();
