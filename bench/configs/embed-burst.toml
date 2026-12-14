@@ -1,0 +1,17 @@
+# Use as burst.toml in a standalone source snapshot for the embedding sweep.
+# Burst takes datasets and environment settings from the source root, not the grid.
+[project]
+name = "voice-identification-embeddings"
+
+[env]
+setup = "bash scripts/embed-setup.sh"
+files = ["requirements-embed.txt", "scripts/embed-setup.sh"]
+
+[run]
+timeout = 7200
+parallel = 1
+data = ["clac-readings"]
+
+[colab]
+gpu = "T4"
+high_mem = false

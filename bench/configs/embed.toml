@@ -1,0 +1,2 @@
+command = 'bash scripts/embed-setup.sh && OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 HF_HOME="$BURST_ENV/huggingface" "$BURST_ENV/venv/bin/python" scripts/embed_voices.py --dataset {dataset}'
+tasks = [{ dataset = "clac-readings" }]
