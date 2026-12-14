@@ -56,3 +56,29 @@ advantage on the "outside the components" family that a real listener may not gr
 real taste also depends on things none of the measurements capture. Models with richer inputs
 must therefore also hold up on the per-voice ("idiosyncratic") family, and this caveat is reported
 with any result that favours them.
+
+## Log
+
+### Model fix before tuning (commits b052098, cfccf9a)
+Optional models now choose settings by the observed-Hessian Laplace evidence. The Fisher version
+picked lapse 0.15 and scale 4 in every run. An independent review found no correctness bugs.
+Still open: whether the Hessian evidence is biased the other way (toward lapse 0 and small
+scales). `bench/evidence_check.py` (in progress) compares Hessian, Fisher and EP against an
+importance-sampled reference; EP evidence will be a model option for tuning.
+
+### Tuning round 1 (tune reps 0–1, multi 0–7; 51 rules, 104 listeners, 200 comparisons)
+Results are in `data/bench/round2/tune1*` (not in git). The survivors were ranked by the composite
+averaged over the eight shortlist variants. Taking each rule's best variant rewards noise in
+"liked areas found": with 37 multi-area listeners its intervals are about ±0.07.
+- Leaders: top-two Thompson (β 0.5), modes (radius 1, recent 30), and information about the best
+  area (radius 0.8–1). Their main gain over random is liked areas found: about 0.65–0.75 against
+  0.48 at 200 comparisons.
+- BALD has the best accuracy (0.86 of ceiling at 200, against 0.82 for random) but weak area
+  coverage.
+- Pure EUBO and UCB lose 0.15–0.2 accuracy, because they keep asking about the current favourites.
+  They keep their best arm, plus a variant that starts with BALD.
+- Spacing 0.6 and kNN-20 shortlists do best on average; draws and spacing 1.0 do worst.
+
+### Tuning round 2 (tune reps 8–10, multi 8–19; 37 rules)
+This round has 23 survivors, refinements around the leaders (β 0.4/0.6, temperature, coverage
+exploration, a BALD warmup), and mixes of top-two Thompson with modes or information.
