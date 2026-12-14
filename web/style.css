@@ -142,7 +142,8 @@ button.link {
 }
 button.link:hover:not(:disabled) { background: #fff; color: #000; }
 
-.share { display: flex; align-items: center; gap: .75rem; }
+.share { display: flex; align-items: center; gap: .5rem; flex-wrap: wrap; justify-content: flex-end; }
+.share button { white-space: nowrap; }
 #share-url {
   width: 100%; margin-top: .5rem; font: inherit; color: #e6e6e6; background: var(--control);
   border: 1px solid var(--control-border); border-radius: 3px; padding: .3rem .5rem;

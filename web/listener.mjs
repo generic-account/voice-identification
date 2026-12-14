@@ -406,6 +406,29 @@ byId("share-link").addEventListener("click", async () => {
   }
 });
 
+// The whole saved session (votes, stars, hidden voices) as JSON, for offline analysis.
+// Phones get the share sheet when it can carry files; elsewhere it downloads.
+byId("download-votes").addEventListener("click", async () => {
+  const note = byId("share-status");
+  const name = `voice-votes-${new Date().toISOString().slice(0, 10)}.json`;
+  const file = new File([JSON.stringify(session, null, 1)], name, { type: "application/json" });
+  if (navigator.canShare?.({ files: [file] })) {
+    try {
+      await navigator.share({ files: [file] });
+      return;
+    } catch (error) {
+      if (error.name === "AbortError") return;
+    }
+  }
+  const url = URL.createObjectURL(file);
+  const link = Object.assign(document.createElement("a"), { href: url, download: name });
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  note.textContent = `${session.votes.length} votes saved.`;
+});
+
 // A shared link opens a listen-only view and leaves this browser's session alone.
 const shared = parseShortlist(location.hash);
 addEventListener("hashchange", () => location.reload());

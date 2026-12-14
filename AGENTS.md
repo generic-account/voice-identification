@@ -22,8 +22,9 @@ Keep these stable unless you migrate saved data:
 - Plain HTML, CSS and ES modules with no build step, served by a Python stdlib server. No Rust, Wasm
   or frameworks.
 - Stars are for saving and sharing only. They never affect ranking or the preference model.
-- No export or import buttons. Sharing uses `#shortlist=…&starred=…` links, and durability comes
-  from the server autosave.
+- No import button. One export exists: "Download votes" saves the session JSON so the owner can hand
+  their votes over for analysis (owner's request, 2026-12-14). Sharing uses `#shortlist=…&starred=…`
+  links; on Pages, votes live in browser storage.
 - The explorer offers only the cleaned PCA (`rank:level:resid`) plus raw measurements.
 - Style matches the owner's other sites: black, Times New Roman, 760px column, trans-flag favicon.
 - The search must not push the owner along one or two axes. Model choices must be justified by the
