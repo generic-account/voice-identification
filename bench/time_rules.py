@@ -45,7 +45,7 @@ def main(argv=None):
     n = len(pool.ids)
     rng = np.random.default_rng(args.seed)
     taste = pool.pcs[:, 0] - 0.5 * pool.pcs[:, 2] ** 2
-    model = Model(Kernels(pool.pcs), "gp")
+    model = Model(Kernels(pool), "gp")
     pairs, started = [], time.perf_counter()
     while len(pairs) < args.trials:
         i, j = (int(v) for v in rng.choice(n, size=2, replace=False))

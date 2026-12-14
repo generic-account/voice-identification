@@ -55,7 +55,7 @@ def pc_distance(x):
 
 def setup():
     pool = load_pool()
-    kernels = Kernels(pool.pcs)
+    kernels = Kernels(pool)
     distance = pc_distance(pool.pcs)
     neighbors = distance.copy()
     np.fill_diagonal(neighbors, np.inf)
