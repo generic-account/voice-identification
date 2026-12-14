@@ -121,7 +121,7 @@ export function createGpMessageHandler(post) {
         }
       }
     } catch (error) {
-      post({ id, revision, error: error.message });
+      post({ id, revision, error: String(error?.message ?? error) });
       return;
     }
     post({ id, revision, result }, transfer);

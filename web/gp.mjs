@@ -1001,7 +1001,7 @@ function validateComparison(first, second, choseFirst, n) {
 // lapses (the "fit" grid), average ("argmax" only). EP uses a fixed lapse (default 0.04).
 export class GpModel {
   constructor(space, { lapse = MODEL_LAPSE, evidence = "hessian", lapses = LAPSES, average = "argmax",
-    ard = false, learnMix = false, additive = false, inputs = "pc10" } = {}) {
+    ard = false, learnMix = false, additive = false, inputs = "pc10", retryUnconverged = false } = {}) {
     if (average !== "argmax") throw new Error("only average = 'argmax' is ported (BMA: see refit)");
     if (ard || learnMix || additive || inputs !== "pc10") {
       throw new Error("ard, learnMix, additive and non-pc10 inputs are not ported yet");
@@ -1012,7 +1012,8 @@ export class GpModel {
     lapses = [...new Set(lapses)];
     if (!lapses.length || !lapses.every(validLapse)) throw new Error("lapses must supply valid lapses");
     this.space = space;
-    this.options = { lapse, evidence, lapses, average };
+    if (typeof retryUnconverged !== "boolean") throw new Error("retryUnconverged must be a boolean");
+    this.options = { lapse, evidence, lapses, average, retryUnconverged };
     this.evidence = evidence;
     this.evidenceFallbacks = 0;
     this.first = [];
@@ -1191,11 +1192,12 @@ export class GpModel {
     }
 
     // Python scores the 80-step result and continues that mode for the published posterior.
-    // Retry competitive capped fits in JS before committing to the winner. Keep the first
-    // pass's warm-start chain and compare on the original grid order for exact ties.
+    // By default JS does the same, so it makes the choices the benchmark measured. With
+    // retryUnconverged, competitive capped fits are refit before committing to the winner;
+    // that can change the chosen setting relative to Python (off until benchmarked).
     const select = () => candidates.reduce((best, c) => c.evidence > best.evidence ? c : best);
     let best = select();
-    for (;;) {
+    while (this.options.retryUnconverged) {
       const candidate = candidates.find(c => !c.fit.converged && !c.retried && c.evidence >= best.evidence - 1e-3);
       if (!candidate) break;
       const unit = data.unitDifferences(GpSpace.weights(candidate.hyper));
@@ -1235,8 +1237,9 @@ export class GpModel {
     if (this.posterior.fellBack) this.evidenceFallbacks += 1;
   }
 
-  // A grid refit starts an independent warm-start chain. Skip the intervening ordinary
-  // updates before the last refit, but retain earlier refits for the fallback count.
+  // A grid refit starts an independent warm-start chain and reads only the comparison
+  // history and the options, so only the last scheduled refit affects the restored state.
+  // Earlier refits are skipped (evidenceFallbacks then counts only that refit onward).
   // After the last refit, follow every warm start in order (lapsed fits can be multimodal).
   restore(comparisons) {
     if (this.T) throw new Error("restore needs a model with no comparisons yet");
@@ -1244,10 +1247,8 @@ export class GpModel {
     const total = comparisons.length;
     let last = 0;
     for (const at of REFIT_AT) if (at <= total && at > last) last = at;
-    for (let i = 0; i < last; i++) {
-      this._record(...comparisons[i]);
-      if (REFIT_AT.has(i + 1)) this.refit();
-    }
+    for (let i = 0; i < last; i++) this._record(...comparisons[i]);
+    if (last) this.refit();
     for (let i = last; i < total; i++) this._append(...comparisons[i]);
     return this;
   }

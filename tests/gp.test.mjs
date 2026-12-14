@@ -272,7 +272,7 @@ test("refit retries a competitive capped candidate before choosing it", () => {
   const space = new GpSpace([[0.3, -0.3], [0.3, -0.2], [0.6, 0.8], [-0.5, -0.2], [-1.1, -0.2]]);
   const history = "14+ 02- 32- 43- 40- 13+ 34+ 23+ 40- 34+ 12- 01+ 04- 21+ 02- 41- 42- 01+ 42- 21- 43- 41- 24+ 10- 23+"
     .split(" ").map(([a, b, chosen]) => [+a, +b, chosen === "+"]);
-  const model = new GpModel(space, { lapse: 0.15, evidence: "hessian" }).restore(history);
+  const model = new GpModel(space, { lapse: 0.15, evidence: "hessian", retryUnconverged: true }).restore(history);
   model.refit();
   const winner = model.lastRefit.candidates.find(c => c.hyper === model.lastRefit.chosen);
   assert.equal(winner.hyper.length, 1.4);
