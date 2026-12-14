@@ -82,3 +82,20 @@ averaged over the eight shortlist variants. Taking each rule's best variant rewa
 ### Tuning round 2 (tune reps 8–10, multi 8–19; 37 rules)
 This round has 23 survivors, refinements around the leaders (β 0.4/0.6, temperature, coverage
 exploration, a BALD warmup), and mixes of top-two Thompson with modes or information.
+
+### Evidence check (600 cases, run f18aa552; `bench/evidence_check.py`)
+The setup:
+- 5 families: monotone, peak, multi, null and offpca.
+- SNR indices 0 and 3, true lapse 0 to 0.15, and 40, 100 or 200 random-pair comparisons.
+- The kernel shape is fixed, and lapse × scale is chosen by each method.
+- The reference is importance sampling. Its winner was resolved in 518 of the 600 cases.
+
+| Method | Picks the reference winner | Mean regret (nats) | Picked scale vs reference |
+|---|---|---|---|
+| EP | 86–98% | ≤ 0.015 | close |
+| Hessian Laplace | 30–44% | 0.13–0.40 | about half (0.6 vs 1.0–1.6) |
+| Fisher Laplace | 30–58% | 0.30–0.76 | about double (2–3) |
+
+The reference picks a lapse near 0.1 whatever the true lapse is, so the residual misfit looks like lapse to it. Hessian picks about 0.04, and Fisher picks 0.15.
+
+EP costs about 0.03 s per candidate at T = 100 and 0.11 s at T = 200 in Python, against 0.002–0.004 s for Laplace. Whether better evidence improves the search itself is tested in the model-option round.
