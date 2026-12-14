@@ -62,6 +62,17 @@ export class GpClient {
     return this._send("query", { query: "hyper", revision });
   }
 
+  // The strategy's next pair: { pair, rule, via }. history: presented pairs (default: the
+  // model's comparisons). Derive `seed` from the session seed and trial for reproducible resumes.
+  nextPair(seed, history, revision) {
+    return this._send("query", { query: "nextPair", seed, history, revision });
+  }
+
+  // Shortlists of voice indices by variant name (default: every ported variant).
+  shortlist(revision, names) {
+    return this._send("query", { query: "shortlist", names, revision });
+  }
+
   _stop(error) {
     if (this.failure) return;
     this.failure = error;

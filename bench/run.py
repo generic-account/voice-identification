@@ -53,13 +53,19 @@ def pc_distance(x):
     return np.sqrt(np.maximum(squared[:, None] + squared[None, :] - 2 * x @ x.T, 0))
 
 
-def setup():
-    pool = load_pool()
-    kernels = Kernels(pool)
-    distance = pc_distance(pool.pcs)
+def shortlist_geometry(pcs):
+    """Distances between voices and each voice's nearest other voices, for the shortlists."""
+    distance = pc_distance(pcs)
     neighbors = distance.copy()
     np.fill_diagonal(neighbors, np.inf)
     neighbors = np.argsort(neighbors, axis=1, kind="stable")[:, :min(max(NEIGHBORS), len(neighbors) - 1)]
+    return distance, neighbors
+
+
+def setup():
+    pool = load_pool()
+    kernels = Kernels(pool)
+    distance, neighbors = shortlist_geometry(pool.pcs)
 
     x = standardize(np.column_stack([pool.pcs, pool.raw]))
     raw_distance = pc_distance(x)

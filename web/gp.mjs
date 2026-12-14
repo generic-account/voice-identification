@@ -856,13 +856,41 @@ export class Posterior {
     }
   }
 
-  // V[v] = L⁻¹ (root ⊙ KA[v]), voice-major n × T, built on first use: O(n·T²).
+  // V[v] = L⁻¹ (root ⊙ KA[v]), voice-major n × T, built on first use: O(n·T²). Four voices
+  // are solved together (each L entry is loaded once for four independent sums); every
+  // voice's arithmetic is the same as solving it alone.
   get V() {
     if (this._V === null) {
-      const { T, stride } = this;
+      const { T, stride, L, root, KA } = this;
       const n = this.space.n;
       const V = new Float64Array(n * T);
-      for (let v = 0; v < n; v++) {
+      let v0 = 0;
+      for (; v0 + 3 < n; v0 += 4) {
+        const r0 = v0 * T;
+        const r1 = r0 + T;
+        const r2 = r1 + T;
+        const r3 = r2 + T;
+        for (let t = 0; t < T; t++) {
+          const rt = t * T;
+          let s0 = root[t] * KA[v0 * stride + t];
+          let s1 = root[t] * KA[(v0 + 1) * stride + t];
+          let s2 = root[t] * KA[(v0 + 2) * stride + t];
+          let s3 = root[t] * KA[(v0 + 3) * stride + t];
+          for (let k = 0; k < t; k++) {
+            const l = L[rt + k];
+            s0 -= l * V[r0 + k];
+            s1 -= l * V[r1 + k];
+            s2 -= l * V[r2 + k];
+            s3 -= l * V[r3 + k];
+          }
+          const pivot = L[rt + t];
+          V[r0 + t] = s0 / pivot;
+          V[r1 + t] = s1 / pivot;
+          V[r2 + t] = s2 / pivot;
+          V[r3 + t] = s3 / pivot;
+        }
+      }
+      for (let v = v0; v < n; v++) {
         const row = v * T;
         for (let t = 0; t < T; t++) {
           const rt = t * T;

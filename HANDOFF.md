@@ -171,6 +171,14 @@ many simulated tastes partly use measurements the PCA misses.
     Parity: `bench/export_parity.py` writes `tests/fixtures/gp-parity-*.json` for
     `tests/gp.test.mjs`; `scripts/check_gp_parity.mjs` runs the same check on the real pool, and
     `scripts/time_gp.mjs` times it.
+  - `acquire.mjs`: browser port of the round-2 finalists' pair picking from `bench/strategies.py`
+    (BALD with its lapse-aware bound, maxvar, modes, top-two Thompson, coverage and random
+    exploration, epsilon, mix with warmup). `shortlist.mjs`: the plain, spacing-0.6, kNN-10 and
+    kNN-20 shortlists from `bench/run.py`. `geometry.mjs`: voice distances and neighbours for
+    both. The worker serves them as `nextPair` and `shortlist` queries (strategy given at
+    `init`). Not wired into the page yet. Parity: `bench/export_rules_parity.py` writes
+    `tests/fixtures/rules-parity-*.json` for `tests/acquire.test.mjs`;
+    `scripts/check_rules_parity.mjs` checks the real pool, and `scripts/time_rules.mjs` times it.
 - `scripts/` (Python):
   - `serve_listener.py`: the local server (see Run).
   - `clac_archive.py`: inspect or extract from the CLAC ZIP, local or over HTTP ranges.

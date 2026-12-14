@@ -1,14 +1,27 @@
 // Module worker protocol. Each request has an id and receives { id, revision, result }
 // or { id, revision, error }. Revisions are nonnegative integers supplied by the caller.
 //
-// init: { pcs, n, d, options?, revision? } (revision defaults to 0, empty history)
+// init: { pcs, n, d, options?, strategy?, revision? } (revision defaults to 0, empty history).
+//   strategy: a pair-picking config (web/acquire.mjs parseStrategy: Python's Strategy fields,
+//   or a FINALISTS name). Its model_options seed the model options; `options` override them.
 // comparisons: { revision, comparisons } (complete history, oldest comparison first)
 // query: { revision?, query, ...args }; reply reports the revision actually used
 //   mean, hyper: no arguments
 //   pairVariance: { pairs: [[first, second], ...] }
 //   covariance: { index }, row-major result
 //   draws: { index, count, seed }, one Float64Array per draw
+//   nextPair: { seed, history?, trial? } -> { pair: [first, second], rule, via }, or null when
+//     every pair has been asked. history: every presented pair [[first, second], ...], oldest
+//     first, including pairs answered Both, Neither or Skip (default: the model's
+//     comparisons); trial defaults to its length. Each call draws from makeRng(seed), so a
+//     caller that derives the seed from the session seed and trial gets the same pair on resume.
+//   shortlist: { names? } -> { plain, "spacing-0.6", "knn-10", "knn-20" } (voice indices)
+// The posterior covariance behind nextPair is built once per model revision, and the prior
+// Cholesky factor once per kernel setting.
+import { PosteriorView, RootCache, choosePair, parseStrategy, randomSource } from "./acquire.mjs";
+import { PoolGeometry } from "./geometry.mjs";
 import { GpModel, GpSpace, makeRng, validateComparisons, validateVoice } from "./gp.mjs";
+import { VARIANTS, shortlists } from "./shortlist.mjs";
 
 function validateRevision(revision) {
   if (!Number.isSafeInteger(revision) || revision < 0) throw new RangeError("invalid history revision");
@@ -21,7 +34,16 @@ function validateIndex(index, n) {
   for (const voice of index) validateVoice(voice, n);
 }
 
-function queryModel(model, message, transfer) {
+function validateHistory(history, n) {
+  if (!Array.isArray(history)) throw new TypeError("history must be a list of pairs");
+  for (const pair of history) {
+    if (!Array.isArray(pair) || pair.length !== 2) throw new TypeError("expected two voice indices");
+    validateIndex(pair, n);
+    if (pair[0] === pair[1]) throw new Error("a history pair needs two different voices");
+  }
+}
+
+function queryModel(model, message, transfer, rules) {
   const { posterior, space } = model;
   switch (message.query) {
     case "mean": {
@@ -59,6 +81,26 @@ function queryModel(model, message, transfer) {
       for (const value of values) transfer.push(value.buffer);
       return values;
     }
+    case "nextPair": {
+      if (!rules.strategy) throw new Error("initialize the GP worker with a strategy first");
+      if (typeof message.seed !== "string" && !Number.isFinite(message.seed)) throw new TypeError("invalid pair seed");
+      const history = message.history ?? model.first.map((first, i) => [first, model.second[i]]);
+      validateHistory(history, space.n);
+      const trial = message.trial ?? history.length;
+      if (!Number.isSafeInteger(trial) || trial < 0) throw new RangeError("invalid trial");
+      const view = rules.view(model);
+      return choosePair({
+        strategy: rules.strategy, view, history, trial, geometry: rules.geometry,
+        random: randomSource(view, makeRng(message.seed)),
+      });
+    }
+    case "shortlist": {
+      const names = message.names ?? VARIANTS;
+      if (!Array.isArray(names) || !names.every(name => VARIANTS.includes(name))) {
+        throw new Error(`shortlists are ${VARIANTS.join(", ")}`);
+      }
+      return shortlists(posterior.mean, rules.geometry, space.medianDistance, names);
+    }
     default:
       throw new Error(`unknown GP query ${message.query}`);
   }
@@ -67,6 +109,22 @@ function queryModel(model, message, transfer) {
 export function createGpMessageHandler(post) {
   let model = null;
   let revision = null;
+  // Pair-picking state: the strategy, the pool geometry, and caches tied to the model.
+  const roots = new RootCache();
+  let viewed = null;
+  let view = null;
+  const rules = {
+    strategy: null,
+    geometry: null,
+    // One view (and covariance) per posterior: a new posterior means a new revision's state.
+    view(current) {
+      if (viewed !== current.posterior) {
+        view = new PosteriorView(current, roots);
+        viewed = current.posterior;
+      }
+      return view;
+    },
+  };
   return message => {
     const id = message?.id;
     const transfer = [];
@@ -76,8 +134,11 @@ export function createGpMessageHandler(post) {
         if (model) throw new Error("GP worker is already initialized");
         const nextRevision = message.revision === undefined ? 0 : message.revision;
         validateRevision(nextRevision);
+        const strategy = message.strategy === undefined ? null : parseStrategy(message.strategy);
         const space = new GpSpace(message.pcs, message.n, message.d);
-        model = new GpModel(space, { evidence: "ep", ...message.options });
+        model = new GpModel(space, { evidence: "ep", ...strategy?.modelOptions, ...message.options });
+        rules.strategy = strategy;
+        rules.geometry = new PoolGeometry(message.pcs, space.n, space.d);
         revision = nextRevision;
         result = { comparisons: 0 };
       } else {
@@ -115,7 +176,7 @@ export function createGpMessageHandler(post) {
             validateRevision(message.revision);
             if (message.revision !== revision) throw new Error("query revision is unavailable");
           }
-          result = queryModel(model, message, transfer);
+          result = queryModel(model, message, transfer, rules);
         } else {
           throw new Error(`unknown GP request ${message?.type}`);
         }
