@@ -2,11 +2,14 @@
 
 Usage:
   python -m bench.time_rules --trials 400 --repeats 5
+  python -m bench.time_rules --trials 400 --config bench/configs/round2-acquisition-grid.json
 
 Builds one GP posterior from random pairs answered by a simple taste, then times
-`Selector.next_pair` with epsilon 0 for each rule at its default settings plus the
-heaviest settings in the example grid. The prior Cholesky is cached on the model
-beforehand (it is model work, shared by every Thompson-style rule) and timed separately.
+`Selector.next_pair` with epsilon 0. Without --config it times each rule at its default
+settings plus the heaviest settings in the example grid. With --config it times every pair
+rule each configured strategy can reach (mix parts, schedule stages, exploration), with that
+strategy's knobs, and reports the slowest per strategy. The prior Cholesky is cached on the
+model beforehand (it is model work, shared by every Thompson-style rule) and timed separately.
 """
 
 import argparse
@@ -18,7 +21,7 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 import numpy as np
 
 from .model import Kernels, Model
-from .strategies import Selector, Strategy
+from .strategies import KNOBS, Selector, Strategy, load_strategies, rules_used
 from .voices import load_pool
 
 CASES = [
@@ -26,11 +29,31 @@ CASES = [
     ("thompson", {}), ("thompson", {"temperature": 1.5}), ("thompson", {"draws": 8}),
     ("top-two-thompson", {}), ("top-two-thompson", {"beta": 0.0}),
     ("thompson-vs-best", {}), ("thompson-vs-best", {"k": 10}),
-    ("maxinfo", {}), ("maxinfo", {"draws": 64, "candidates": 64}),
-    ("maxinfo", {"draws": 80, "candidates": 48}), ("maxinfo", {"draws": 128, "candidates": 64}),
-    ("ucb", {}), ("maxvar", {}), ("maxvar", {"top_fraction": 0.2}),
-    ("modes", {}), ("modes", {"draws": 80, "radius": 0.3}), ("modes", {"draws": 128, "radius": 0.3}),
+    ("maxinfo", {}), ("maxinfo", {"condition": "value"}),
+    ("maxinfo", {"draws": 80}), ("maxinfo", {"candidates": 48}), ("maxinfo", {"draws": 80, "candidates": 48}),
+    ("ucb", {}), ("maxvar", {}), ("maxvar", {"top_fraction": 0.03}),
+    ("modes", {}), ("modes", {"draws": 80, "radius": 1.2}),
 ]
+
+
+def cases_from_config(path):
+    """(strategy name, rule, knobs) for every pair rule a configured strategy can reach."""
+    for name, strategy in load_strategies(path).items():
+        for rule in sorted(rules_used(strategy)):
+            yield name, rule, strategy.rule_options.get(rule, {}) if rule in KNOBS else {}
+
+
+def time_case(rule, knobs, pairs, model, pool, seed, trials, repeats):
+    strategy = Strategy("timing", "gp", rule, epsilon=0, rule_options={rule: knobs} if knobs else {})
+    selector = Selector(strategy, len(pool.ids), np.random.default_rng(seed), points=pool.pcs)
+    for i, j in pairs:
+        selector.record(i, j)
+    times = []
+    for repeat in range(repeats):
+        started = time.perf_counter()
+        selector.next_pair(model, trials + repeat)
+        times.append(1000 * (time.perf_counter() - started))
+    return float(np.median(times)), max(times)
 
 
 def main(argv=None):
@@ -39,6 +62,7 @@ def main(argv=None):
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--voices", help="voices.json path (default: as bench.run finds it)")
+    parser.add_argument("--config", help="time every strategy in this config instead of CASES")
     args = parser.parse_args(argv)
 
     pool = load_pool(args.voices)
@@ -58,18 +82,23 @@ def main(argv=None):
     model.prior_root()
     print(f"prior Cholesky (cached per kernel setting): {1000 * (time.perf_counter() - started):.0f} ms")
 
-    print(f"{'rule':18} {'options':38} {'median ms':>9} {'max ms':>7}")
+    timed = {}
+    if args.config:
+        print(f"{'strategy':24} {'slowest rule':18} {'options':44} {'median ms':>9} {'max ms':>7}")
+        slowest = {}
+        for name, rule, knobs in cases_from_config(args.config):
+            key = (rule, repr(sorted(knobs.items())))
+            if key not in timed:
+                timed[key] = time_case(rule, knobs, pairs, model, pool, args.seed, args.trials, args.repeats)
+            if name not in slowest or timed[key][0] > slowest[name][2][0]:
+                slowest[name] = (rule, knobs, timed[key])
+        for name, (rule, knobs, (median, worst)) in slowest.items():
+            print(f"{name:24} {rule:18} {str(knobs):44} {median:9.0f} {worst:7.0f}", flush=True)
+        return
+    print(f"{'rule':18} {'options':52} {'median ms':>9} {'max ms':>7}")
     for rule, knobs in CASES:
-        strategy = Strategy("timing", "gp", rule, epsilon=0, rule_options={rule: knobs} if knobs else {})
-        selector = Selector(strategy, n, np.random.default_rng(args.seed), points=pool.pcs)
-        for i, j in pairs:
-            selector.record(i, j)
-        times = []
-        for repeat in range(args.repeats):
-            started = time.perf_counter()
-            selector.next_pair(model, args.trials + repeat)
-            times.append(1000 * (time.perf_counter() - started))
-        print(f"{rule:18} {str(knobs):38} {np.median(times):9.0f} {max(times):7.0f}", flush=True)
+        median, worst = time_case(rule, knobs, pairs, model, pool, args.seed, args.trials, args.repeats)
+        print(f"{rule:18} {str(knobs):52} {median:9.0f} {worst:7.0f}", flush=True)
 
 
 if __name__ == "__main__":

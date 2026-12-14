@@ -80,7 +80,7 @@ class StrategyConfigTest(unittest.TestCase):
 
     def test_mix_runs_bald_warmup_then_uses_weights_and_schedule(self):
         strategy = Strategy("mixed", "gp", "mix", epsilon=0, rule_options={
-            "warmup": 2, "mix": {"bald": 0, "eubo": 1},
+            "warmup": 2, "mix": {"eubo": 1},
             "schedule": [{"start": 4, "rule": "coverage"}],
         })
         selector = Selector(strategy, 72, np.random.default_rng(0))

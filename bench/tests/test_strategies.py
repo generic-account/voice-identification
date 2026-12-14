@@ -2,21 +2,25 @@ import os
 os.environ["OPENBLAS_NUM_THREADS"] = "1"
 
 import json
+import pickle
 import unittest
 from pathlib import Path
+from dataclasses import asdict
 from tempfile import TemporaryDirectory
 
 import numpy as np
 
 from bench.model import MODEL_LAPSE, Kernels, Model
-from bench.strategies import KNOBS, STRATEGIES, Selector, Strategy, load_strategies, rules_used
+from bench.strategies import (BALD_C, KNOBS, MIN_GROUP, STRATEGIES, Selector, Strategy, bald, bald_bound,
+                              binary_entropy, information, load_strategies, rules_used, value_groups)
 from scipy.special import ndtr
 
 NEW_RULES = {
     "thompson": [{}, {"temperature": 1.5}, {"draws": 4}, {"temperature": 0.7, "draws": 3}],
     "top-two-thompson": [{}, {"beta": 0}, {"beta": 1, "temperature": 2.0}],
     "thompson-vs-best": [{}, {"k": 3}, {"k": 5, "temperature": 0.5}],
-    "maxinfo": [{}, {"draws": 16, "candidates": 6}],
+    "maxinfo": [{}, {"draws": 16, "candidates": 6, "condition": "value"}, {"condition": "value"},
+                {"condition": "cluster", "radius": 0.5, "draws": 24, "candidates": 8}],
     "ucb": [{}, {"beta": 0}, {"beta": 3.5}],
     "maxvar": [{}, {"top_fraction": 0.3}, {"top_fraction": 0.05, "beta": 0}],
     "modes": [{}, {"draws": 16, "radius": 0.2, "recent": 0}, {"radius": 2.0, "recent": 30, "beta": 0}],
@@ -223,7 +227,10 @@ class ValidationTest(unittest.TestCase):
             ("thompson", {"temprature": 1}), ("top-two-thompson", {"beta": 1.5}),
             ("thompson-vs-best", {"k": 0}), ("maxinfo", {"draws": 1}), ("maxinfo", {"candidates": "all"}),
             ("ucb", {"beta": -1}), ("maxvar", {"top_fraction": 0}), ("maxvar", {"top_fraction": 1.2}),
-            ("modes", {"radius": 0}), ("modes", {"recent": -1}), ("eubo", {"k": None}),
+            ("modes", {"radius": 0}), ("modes", {"recent": -1}), ("eubo", {"k": 0}),
+            ("maxinfo", {"condition": "winner"}), ("maxinfo", {"draws": 2 * MIN_GROUP - 1}),
+            ("maxinfo", {"condition": "value", "radius": 1.0}),             # radius needs cluster
+            ("maxvar", {"beta": 1.0}), ("maxvar", {"top_fraction": 1.0, "beta": 1.0}),
         ]
         for rule, knobs in bad:
             with self.subTest(rule=rule, knobs=knobs):
@@ -265,18 +272,395 @@ class ValidationTest(unittest.TestCase):
                 self.assertTrue(knob.default is None or knob.check(knob.default), (rule, key))
 
 
+class Stub:
+    posterior = None
+
+
+def record_rules(selector):
+    """Route each pair rule to a log instead of running it."""
+    calls = []
+    selector.best_pair = lambda posterior, rule, top=None: calls.append(rule) or (0, 1)
+    selector.random_pair = lambda: calls.append("random") or (0, 1)
+    selector.coverage_pair = lambda: calls.append("coverage") or (0, 1)
+    selector.RULE_METHODS = {rule: (lambda rule: lambda self, model, **knobs: calls.append(rule) or (0, 1))(rule)
+                             for rule in Selector.RULE_METHODS}
+    return calls
+
+
+class WithLapse:
+    """A model wrapper that exposes a lapse, like a model that learns one."""
+
+    def __init__(self, model, lapse, on_posterior=False):
+        self.model = model
+        # Real posteriors now carry their own lapse; hide it when testing the model-level fallback.
+        shown = lapse if on_posterior else None
+        self.posterior = type("P", (), {"lapse": shown, "__getattr__": lambda s, k: getattr(model.posterior, k)})()
+        if not on_posterior:
+            self.lapse = lapse
+
+    def prior_root(self):
+        return self.model.prior_root()
+
+
+class CountingModel:
+    def __init__(self, model):
+        self.model, self.posterior, self.calls = model, model.posterior, 0
+
+    def prior_root(self):
+        self.calls += 1
+        return self.model.prior_root()
+
+
+def independent_voices(seed=1, shots=40):
+    """Two contenders, many long shots and an irrelevant high-variance pair, as independent
+    Gaussians, with coordinates that put the contenders in different areas."""
+    rng = np.random.default_rng(seed)
+    mean = np.r_[2.0, 1.95, np.full(shots, 0.6), -6.0, -6.0]
+    sd = np.r_[0.4, 0.4, np.full(shots, 0.55), 2.0, 2.0]
+    points = np.column_stack([np.r_[0, 6, rng.uniform(-2, 8, shots), 30, 31],
+                              np.r_[0, 0, rng.uniform(5, 12, shots), 0, 1]])
+    return mean, sd, points
+
+
+class MaxinfoTest(unittest.TestCase):
+    def test_information_is_unbiased_when_the_answer_says_nothing_about_the_group(self):
+        rng = np.random.default_rng(0)
+        plug, jack = [], []
+        for _ in range(200):
+            likelihood = ndtr(rng.normal(0, 2, size=(64, 30)))   # draws vary, groups are unrelated
+            groups = rng.permutation(np.arange(64) // 8)
+            jack.append(information(likelihood, groups).mean())
+            sizes = np.bincount(groups)
+            means = np.array([likelihood[groups == g].mean(axis=0) for g in range(len(sizes))])
+            plug.append((binary_entropy(likelihood.mean(axis=0)) - sizes @ binary_entropy(means) / 64).mean())
+        self.assertGreater(np.mean(plug), 0.02)                 # the plug-in invents information
+        self.assertLess(abs(np.mean(jack)), np.mean(plug) / 10)  # the jackknife removes it
+
+    def test_value_bins_hold_enough_draws(self):
+        rng = np.random.default_rng(0)
+        for draws in (16, 17, 31, 64, 80):
+            counts = np.bincount(value_groups(rng.normal(size=(draws, 12))))
+            self.assertGreaterEqual(counts.min(), MIN_GROUP)
+            self.assertEqual(len(counts), draws // MIN_GROUP)
+
+    def test_area_conditioning_prefers_the_contenders_over_an_irrelevant_noisy_pair(self):
+        """The reviewer's check: with S = 64 most winners are rare, and the old estimator scored
+        an irrelevant high-variance pair above the two contenders."""
+        mean, sd, points = independent_voices()
+        n = len(mean)
+        selector = Selector(strategy_for("maxinfo", {"condition": "cluster"}), n, np.random.default_rng(0), points)
+        rng = np.random.default_rng(2)
+        a, b = np.array([0, n - 2]), np.array([1, n - 1])   # contenders, irrelevant pair
+        wins = 0
+        for _ in range(40):
+            f = mean + sd * rng.normal(size=(64, n))
+            groups = selector.area_groups(f, mean, 0.35)
+            info = information(MODEL_LAPSE / 2 + (1 - MODEL_LAPSE) * ndtr(f[:, a] - f[:, b]), groups)
+            wins += info[0] > info[1]
+        self.assertGreaterEqual(wins, 38)
+
+    def test_small_areas_join_the_nearest_large_one(self):
+        mean, sd, points = independent_voices()
+        n = len(mean)
+        selector = Selector(strategy_for("maxinfo", {"condition": "cluster"}), n, np.random.default_rng(0), points)
+        f = mean + sd * np.random.default_rng(3).normal(size=(64, n))
+        groups = selector.area_groups(f, mean, 0.35)
+        self.assertGreaterEqual(np.bincount(groups)[np.unique(groups)].min(), MIN_GROUP)
+        self.assertGreaterEqual(len(np.unique(groups)), 2)
+        one_area = np.tile(f[:1], (64, 1))   # every draw has the same winner: no areas to compare
+        self.assertIsNone(selector.area_groups(one_area, mean, 0.35))
+
+    def test_candidates_rank_by_wins_then_upper_bound_then_at_random(self):
+        value = strategy_for("maxinfo", {"condition": "value"})
+        selector = Selector(value, 40, np.random.default_rng(0))
+        wins = np.zeros(40, dtype=int)
+        wins[[7, 3]] = [5, 2]
+        upper = np.zeros(40)
+        upper[[11, 12]] = [2.0, 1.0]
+        pools = [tuple(Selector(value, 40, np.random.default_rng(seed))
+                       .candidates(wins, upper, 6)) for seed in range(10)]
+        for pool in pools:
+            self.assertEqual(pool[:4], (7, 3, 11, 12))
+        self.assertGreater(len({pool[4:] for pool in pools}), 5)   # equal voices: random, not by index
+        self.assertFalse(all(set(pool[4:]) <= {0, 1, 2, 4, 5} for pool in pools))
+        self.assertEqual(len(selector.candidates(wins, upper, 6)), 6)
+
+    def test_maxinfo_uses_the_model_lapse(self):
+        points = make_points(40)
+        model = make_model(points, comparisons=20)
+        import bench.strategies as strategies
+        seen = []
+        original = strategies.information
+        strategies.information = lambda likelihood, groups: seen.append(likelihood) or original(likelihood, groups)
+        try:
+            for wrapped, lapse in ((model, MODEL_LAPSE), (WithLapse(model, 0.4), 0.4),
+                                   (WithLapse(model, 0.3, on_posterior=True), 0.3)):
+                seen.clear()
+                Selector(strategy_for("maxinfo", {}), 40, np.random.default_rng(0), points).next_pair(wrapped, 0)
+                self.assertGreaterEqual(seen[0].min(), lapse / 2 - 1e-12)
+                self.assertLessEqual(seen[0].max(), 1 - lapse / 2 + 1e-12)
+                self.assertLess(seen[0].min(), lapse / 2 + 0.05)
+        finally:
+            strategies.information = original
+
+
+class ModesTest(unittest.TestCase):
+    def test_default_radius_forms_areas_in_ten_dimensions(self):
+        """In 10 PCs nearest neighbours sit near 0.4 x the median distance, so radius 0.5 leaves
+        nearly every winner alone; the default 1.0 groups them into a few areas."""
+        points = np.random.default_rng(0).normal(size=(300, 10))
+        selector = Selector(strategy_for("modes", {}), 300, np.random.default_rng(0), points)
+        _, median = selector.distance()
+        winners = np.arange(0, 300, 3)
+        mean = np.zeros(300)
+        loose = len(selector.areas(winners, mean, 0.5 * median)[0])
+        default = len(selector.areas(winners, mean, KNOBS["modes"]["radius"].default * median)[0])
+        self.assertGreater(loose, 0.8 * len(winners))
+        self.assertLess(default, 0.2 * len(winners))
+        self.assertGreaterEqual(default, 2)
+
+    def test_outside_branch_when_the_draws_agree_on_one_area(self):
+        points = make_points(40)
+        model = make_model(points)
+        fixed = model.posterior.mean.copy()
+
+        class Certain:
+            mean = model.posterior.mean
+            pair_variance = model.posterior.pair_variance
+
+            @staticmethod
+            def sample(rng, root):
+                rng.normal()
+                return fixed
+
+        stub = type("M", (), {"posterior": Certain(), "prior_root": lambda self: None})()
+        selector = Selector(strategy_for("modes", {"beta": 0.5}), 40, np.random.default_rng(0), points)
+        calls = []
+        original = selector.outside_pair
+        selector.outside_pair = lambda *args: calls.append(args) or original(*args)
+        pair = selector.next_pair(stub, 0)
+        self.assertEqual(len(calls), 1)
+        distance, median = selector.distance()
+        leader = int(np.argmax(fixed))
+        self.assertIn(leader, pair)
+        other = pair[0] if pair[1] == leader else pair[1]
+        self.assertGreater(distance[leader, other], KNOBS["modes"]["radius"].default * median)
+
+
+class EpsilonWarmupTest(unittest.TestCase):
+    def test_mix_warmup_explores_like_other_rules(self):
+        for rule in ("mix", "hybrid"):
+            with self.subTest(rule=rule):
+                options = {"warmup": 5, "mix": {"ucb": 1}} if rule == "mix" else {"warmup": 5}
+                selector = Selector(Strategy("e", "gp", rule, epsilon=1, rule_options=options), 30,
+                                    np.random.default_rng(0))
+                calls = record_rules(selector)
+                for trial in range(8):
+                    selector.next_pair(Stub(), trial)
+                self.assertEqual(calls, ["random"] * 8)
+
+    def test_decay_counts_from_trial_zero_through_the_warmup(self):
+        strategy = Strategy("d", "gp", "mix", epsilon=0.5,
+                            rule_options={"warmup": 40, "mix": {"ucb": 1}, "epsilon_decay": 0.9})
+        selector = Selector(strategy, 30, np.random.default_rng(0))
+        self.assertEqual(selector.epsilon_at(0), 0.5)
+        self.assertAlmostEqual(selector.epsilon_at(40), 0.5 * 0.9 ** 40)
+        calls = record_rules(selector)
+        for trial in range(60):
+            selector.next_pair(Stub(), trial)
+        explored = [trial for trial, rule in enumerate(calls) if rule == "random"]
+        self.assertTrue(explored and min(explored) < 40)
+        self.assertEqual(set(calls[:40]) - {"random"}, {"bald"})
+        self.assertEqual(set(calls[40:]) - {"random"}, {"ucb"})
+
+
+class LapseAndCachingTest(unittest.TestCase):
+    def test_lapse_comes_from_the_posterior_then_the_model(self):
+        model = make_model(make_points(40))
+        selector = Selector(strategy_for("ucb", {}), 40, np.random.default_rng(0))
+        for wrapped, expected in ((model, MODEL_LAPSE), (WithLapse(model, 0.2), 0.2),
+                                  (WithLapse(model, 0.1, on_posterior=True), 0.1)):
+            selector._model = wrapped
+            self.assertEqual(selector.lapse(), expected)
+
+    def test_bald_with_lapse_matches_quadrature_and_its_bound(self):
+        x, w = np.polynomial.hermite_e.hermegauss(80)
+        w = w / w.sum()
+        m, var = np.meshgrid(np.linspace(-5, 5, 101), np.geomspace(1e-4, 100, 60))
+        m, var = m.ravel(), var.ravel()
+        # The pilot's formula, exactly as archived: built-ins must reproduce bit for bit.
+        houlsby = binary_entropy(ndtr(m / np.sqrt(1 + var))) - (
+            BALD_C / np.sqrt(var + BALD_C ** 2) * np.exp(-m * m / (2 * (var + BALD_C ** 2))))
+        self.assertTrue(np.array_equal(bald(m, var), houlsby))
+        self.assertTrue(np.array_equal(bald(m, var, 0.0), houlsby))
+        for lapse in (0.02, 0.04, 0.1, 0.3, 0.5):
+            with self.subTest(lapse=lapse):
+                g = m[:, None] + np.sqrt(var)[:, None] * x
+                exact = (binary_entropy(lapse / 2 + (1 - lapse) * ndtr(m / np.sqrt(1 + var)))
+                         - binary_entropy(lapse / 2 + (1 - lapse) * ndtr(g)) @ w)
+                approx = bald(m, var, lapse)
+                self.assertLess(np.abs(approx - exact).max(), 0.1)
+                self.assertTrue(np.all(bald_bound(var, lapse) >= approx))
+
+    def test_bald_uses_the_model_lapse_except_in_the_builtins(self):
+        import bench.strategies as strategies
+        model = make_model(make_points(40), comparisons=20)
+        seen = []
+        original = strategies.bald
+        strategies.bald = lambda m, var, lapse=0.0: seen.append(lapse) or original(m, var, lapse)
+        try:
+            for strategy, wrapped, expected in ((STRATEGIES["gp-bald"], WithLapse(model, 0.2), 0.0),
+                                                (Strategy("b", "gp", "bald"), WithLapse(model, 0.2), 0.2),
+                                                (Strategy("b", "gp", "bald"), model, MODEL_LAPSE)):
+                seen.clear()
+                selector = Selector(strategy, 40, np.random.default_rng(5))
+                while not seen:   # skip epsilon trials
+                    selector.next_pair(wrapped, 0)
+                self.assertEqual(set(seen), {expected})
+        finally:
+            strategies.bald = original
+
+    def test_difference_ucb_survives_tiny_negative_variances(self):
+        class Rounded:
+            mean = np.linspace(0, 1, 10)
+
+            @staticmethod
+            def pair_variance(first, second):
+                return np.full(len(first), -1e-15)
+
+        selector = Selector(strategy_for("ucb", {}), 10, np.random.default_rng(0))
+        score = selector.difference_ucb(Rounded(), 0, 2.0, np.arange(10) != 0)
+        self.assertTrue(np.all(np.isfinite(score[1:])))
+
+    def test_prior_root_is_fetched_once_per_pick(self):
+        points = make_points(40)
+        for rule, knobs in (("maxinfo", {}), ("maxinfo", {"condition": "cluster"}), ("modes", {}),
+                            ("thompson", {"draws": 4}), ("top-two-thompson", {"beta": 0})):
+            with self.subTest(rule=rule, knobs=knobs):
+                model = CountingModel(make_model(points, mixture=True))
+                selector = Selector(strategy_for(rule, knobs), 40, np.random.default_rng(0), points)
+                for trial in range(3):
+                    selector.record(*selector.next_pair(model, trial))
+                self.assertEqual(model.calls, 3)
+
+
+class CoverageOrderTest(unittest.TestCase):
+    def test_new_coverage_randomizes_order_and_the_builtin_does_not(self):
+        def first_positions(strategy):
+            positions = set()
+            for seed in range(16):
+                selector = Selector(strategy, 6, np.random.default_rng(seed))
+                selector.seen[:] = [0, 1, 1, 1, 1, 1]   # voice 0 is the only least-heard voice
+                positions.add(selector.next_pair(None, 0).index(0))
+            return positions
+
+        self.assertEqual(first_positions(STRATEGIES["coverage"]), {0})
+        self.assertEqual(first_positions(Strategy("cov", "gp", "coverage", epsilon=0)), {0, 1})
+
+
+class DeadOptionTest(unittest.TestCase):
+    def test_options_that_cannot_take_effect_are_rejected(self):
+        cases = [
+            ("bald", 0.15, {"mix": {"bald": 1}}),                       # no stage uses mix
+            ("bald", 0, {"explore": "coverage"}),                       # epsilon 0
+            ("bald", 0, {"epsilon_decay": 0.99}),
+            ("random", 0.2, {"explore": "coverage"}),                   # random never explores
+            ("coverage", 0.2, {"epsilon_decay": 0.9}),
+            ("bald", 0.15, {"warmup": 20}),                             # only mix and hybrid warm up
+            ("mix", 0.15, {"mix": {"bald": 1, "ucb": 0}}),              # zero weight
+            ("mix", 0.15, {"mix": {"bald": 1}, "ucb": {"beta": 1}}),    # knobs for an unused rule
+            ("ucb", 0.15, {"schedule": [{"start": 0, "rule": "bald"}], "ucb": {"beta": 1}}),  # shadowed
+            ("maxvar", 0.15, {"maxvar": {"beta": 1}}),                  # top_fraction 1 ignores beta
+            ("maxinfo", 0.15, {"maxinfo": {"condition": "value", "radius": 0.8}}),  # radius needs cluster
+        ]
+        for rule, epsilon, options in cases:
+            with self.subTest(rule=rule, options=options):
+                with self.assertRaises(ValueError):
+                    Strategy("dead", "gp", rule, epsilon=epsilon, rule_options=options)
+        with self.assertRaises(ValueError):
+            Strategy("dead", "gp", "bald", warmup=20)
+        with self.assertRaises(ValueError):
+            Strategy("both", "gp", "mix", warmup=20, rule_options={"warmup": 10, "mix": {"ucb": 1}})
+
+    def test_documented_settings_are_accepted(self):
+        Strategy("k", "gp", "eubo", rule_options={"eubo": {"k": None}})
+        Strategy("f", "gp", "maxvar", rule_options={"maxvar": {"top_fraction": 0.05, "beta": 1}})
+        Strategy("c", "gp", "maxinfo", rule_options={"maxinfo": {"condition": "cluster", "radius": 0.8}})
+        Strategy("h", "gp", "hybrid", warmup=20)
+        Strategy("m", "gp", "bald", rule_options={"schedule": [{"start": 10, "rule": "mix"}],
+                                                  "mix": {"ucb": 1}, "warmup": 20})
+        Strategy("e", "gp", "random", epsilon=0.2,
+                 rule_options={"schedule": [{"start": 20, "rule": "bald"}], "explore": "coverage"})
+
+    def test_model_family_is_checked(self):
+        for family in ("item", "ideal", "quad", "gp"):
+            Strategy("ok", family, "bald")
+        with self.assertRaisesRegex(ValueError, "model family"):
+            Strategy("bad", "gpp", "bald")
+
+    def test_points_must_cover_the_pool(self):
+        with self.assertRaisesRegex(ValueError, "points"):
+            Selector(strategy_for("modes", {}), 40, np.random.default_rng(0), make_points(39))
+        for knobs in ({}, {"condition": "cluster"}):
+            with self.assertRaisesRegex(ValueError, "points"):
+                Selector(strategy_for("maxinfo", knobs), 40, np.random.default_rng(0))
+        Selector(strategy_for("maxinfo", {"condition": "value"}), 40, np.random.default_rng(0))   # no areas
+
+
+class GridTest(unittest.TestCase):
+    def test_grid_gives_every_family_a_few_distinct_settings(self):
+        registry = load_strategies(Path(__file__).parents[1] / "configs" / "round2-acquisition-grid.json")
+        self.assertTrue(45 <= len(registry) <= 60, len(registry))
+        self.assertEqual(registry["random"].rule, "random")
+        families = {}
+        for strategy in registry.values():
+            settings = {k: v for k, v in asdict(strategy).items() if k != "name"}
+            families.setdefault(strategy.rule, []).append(json.dumps(settings, sort_keys=True))
+        for rule, settings in families.items():
+            with self.subTest(rule=rule):
+                self.assertEqual(len(set(settings)), len(settings))   # no duplicate under two names
+                if rule != "random":
+                    self.assertTrue(3 <= len(settings) <= 6, len(settings))
+
+    def test_grid_covers_the_recalibrated_and_new_options(self):
+        registry = load_strategies(Path(__file__).parents[1] / "configs" / "round2-acquisition-grid.json")
+        by_rule = lambda rule: [s for s in registry.values() if s.rule == rule]
+        knob = lambda s, rule, key: s.rule_options.get(rule, {}).get(key, KNOBS[rule][key].default)
+        self.assertTrue(all(knob(s, "modes", "radius") >= 0.8 for s in by_rule("modes")))
+        self.assertTrue({0.8, 1.0, 1.2} <= {knob(s, "modes", "radius") for s in by_rule("modes")})
+        self.assertTrue(any(knob(s, "maxvar", "top_fraction") <= 0.05 for s in by_rule("maxvar")))
+        self.assertEqual({knob(s, "maxinfo", "condition") for s in by_rule("maxinfo")}, {"value", "cluster"})
+        mixes = by_rule("mix")
+        self.assertTrue({"eubo", "ucb", "thompson"} <= {r for s in mixes for r in s.rule_options["mix"]})
+        self.assertEqual({s.rule_options["warmup"] for s in mixes}, {20, 40})
+        for rule in ("bald", "thompson", "eubo"):   # exploration varied beyond BALD
+            with self.subTest(rule=rule):
+                variants = {(s.epsilon, s.rule_options.get("explore"), s.rule_options.get("epsilon_decay"))
+                            for s in by_rule(rule)}
+                self.assertGreaterEqual(len(variants), 3)
+
+
 class LegacyTest(unittest.TestCase):
-    def test_only_the_archived_strategies_keep_the_pilot_thompson(self):
+    def test_legacy_needs_the_builtin_marker_not_a_matching_name(self):
         rng = np.random.default_rng(0)
         self.assertTrue(Selector(STRATEGIES["gp-thompson"], 10, rng).legacy)
         self.assertTrue(Selector(STRATEGIES["gp-hybrid"], 10, rng).legacy)
         self.assertFalse(Selector(Strategy("ts", "gp", "thompson"), 10, rng).legacy)
-        self.assertFalse(Selector(Strategy("gp-thompson", "gp", "thompson", epsilon=0.1), 10, rng).legacy)
+        lookalike = Strategy("gp-thompson", "gp", "thompson")
+        self.assertEqual(lookalike, STRATEGIES["gp-thompson"])
+        self.assertFalse(Selector(lookalike, 10, rng).legacy)
+        with TemporaryDirectory() as root:
+            path = Path(root) / "strategies.json"
+            path.write_text(json.dumps([{"name": "gp-thompson", "model": "gp", "rule": "thompson"}]))
+            self.assertFalse(Selector(load_strategies(path)["gp-thompson"], 10, rng).legacy)
+        shipped = pickle.loads(pickle.dumps(STRATEGIES["gp-thompson"]))   # as sent to workers
+        self.assertTrue(Selector(shipped, 10, rng).legacy)
+        self.assertNotIn("_builtin", asdict(STRATEGIES["gp-thompson"]))
 
     def test_legacy_thompson_plays_the_first_draws_winner_first(self):
         points = make_points(40)
         model = make_model(points)
-        strategy = Strategy("gp-thompson", "gp", "thompson")   # equal to the built-in
+        strategy = STRATEGIES["gp-thompson"]
         rng = np.random.default_rng(10)
         self.assertGreater(rng.random(), strategy.epsilon)   # the epsilon draw does not explore
         winner = int(np.argmax(model.posterior.sample(rng, model.prior_root())))
