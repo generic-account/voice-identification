@@ -79,6 +79,35 @@ class PreferenceModelTests(unittest.TestCase):
                     dict(refit_at=at, applied_at=at + lag) for at in (4, 6, 8)
                 ])
 
+    def test_learn_mix_lag_keeps_the_search_chain_and_applies_a_cold_fit(self):
+        options = dict(evidence="ep", lapse=0.04, inputs="pc10+raw", learn_mix=True)
+        baseline = Model(self.kernels, "gp", **options)
+        zero = Model(self.kernels, "gp", refit_lag=0, **options)
+        lagged = Model(self.kernels, "gp", refit_lag=3, **options)
+        cold = Model(self.kernels, "gp", **options)
+        winners = {}
+        with patch.object(Model, "REFIT_AT", {4, 6, 8}):
+            for count, vote in enumerate(comparisons(self.pcs, 12), 1):
+                baseline.add(*vote)
+                zero.add(*vote)
+                lagged.add(*vote)
+                cold.first.append(vote[0])
+                cold.second.append(vote[1])
+                cold.y.append(1.0 if vote[2] else -1.0)
+                self.assertEqual(zero.hyper, baseline.hyper)
+                np.testing.assert_array_equal(zero.posterior.mean, baseline.posterior.mean)
+                self.assertEqual(zero.posterior.evidence, baseline.posterior.evidence)
+                if count in Model.REFIT_AT:
+                    self.assertEqual(lagged._isotropic, baseline._isotropic)
+                    self.assertEqual(lagged._previous, baseline._previous)
+                    self.assertEqual(lagged._pending_refits[-1][1], baseline.hyper)
+                    winners[count + 3] = baseline.hyper
+                if count in winners:
+                    cold._set_members([winners[count]], *cold.arrays(), evidence="fisher")
+                    self.assertEqual(lagged.hyper, cold.hyper)
+                    np.testing.assert_array_equal(lagged.posterior.mean, cold.posterior.mean)
+                    self.assertEqual(lagged.posterior.evidence, cold.posterior.evidence)
+
     def test_refit_lag_preserves_pilot_grid_when_evidence_is_unspecified(self):
         votes = comparisons(self.pcs, 13)
         model = Model(self.kernels, "gp", refit_lag=3)
@@ -99,7 +128,7 @@ class PreferenceModelTests(unittest.TestCase):
         for lag in (-1, True, 1.0, 2.5, "3", None):
             with self.subTest(lag=lag), self.assertRaisesRegex(ValueError, "nonnegative integer"):
                 Model(self.kernels, "gp", refit_lag=lag)
-        for options in [dict(average="bma"), dict(ard=True), dict(learn_mix=True), dict(lapse="fit")]:
+        for options in [dict(average="bma"), dict(ard=True), dict(lapse="fit")]:
             with self.subTest(**options), self.assertRaisesRegex(ValueError, "fixed lapse"):
                 Model(self.kernels, "gp", refit_lag=3, **options)
 

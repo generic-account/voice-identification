@@ -12,10 +12,11 @@
 // - Refit evidence: "ep" at fixed lapse, or Laplace evidence ("fisher" or "hessian"). EP failure
 //   falls back to the observed Hessian, then to penalized Fisher evidence if it is not PD.
 // - Refits at REFIT_AT over the discrete grid (shapes × scales, and LAPSES when lapse = "fit"),
-//   choosing by argmax (Model._refit_options, discrete path).
+//   choosing by argmax (Model._refit_options, discrete path). The pc10+raw learned mix
+//   profiles one grid axis at a time, optimizes the shares and scale, then rescores with EP.
 //
 // Not ported yet: the pilot's legacy path (Model(kernels, "gp") with no options), BMA, ARD,
-// learn_mix, additive kernels and other input layouts. Each has a marked extension point below.
+// additive kernels and other input layouts. Each has a marked extension point below.
 //
 // Cost: an update is O(n·T + T³), and a refit is O(m² + n·T + candidates · T³), where m is the
 // number of compared voices. No n × n matrix is ever stored. Kernel entries are computed from
@@ -363,13 +364,16 @@ export function fisherFactor(Kg, T, fisher) {
 // Half log det(I + Kg H) for a signed curvature H, or a LinAlgError when the whitened mode
 // precision is not PD (_ObservedFactor). With S = sqrt|H| and J = sign(H), the positive block
 // of J + S Kg S is PD; the Schur complement of the negative block must be negative definite.
-export function observedHalfLogdet(Kg, T, curvature) {
+function observedFactor(Kg, T, curvature) {
   const root = curvature.map(c => Math.sqrt(Math.abs(c)));
   const negative = [];
   const positive = [];
   for (let i = 0; i < T; i++) (curvature[i] < 0 ? negative : positive).push(i);
   const signed = (i, j) => root[i] * Kg[i * T + j] * root[j];
-  if (!negative.length) return sumLogDiagonal(cholesky(whitened(Kg, T, root), T), T);
+  if (!negative.length) {
+    const L = cholesky(whitened(Kg, T, root), T);
+    return { root, positive, negative, L, halfLogdet: sumLogDiagonal(L, T) };
+  }
   const p = positive.length;
   const q = negative.length;
   const A = new Float64Array(p * p);
@@ -391,7 +395,12 @@ export function observedHalfLogdet(Kg, T, curvature) {
     }
   }
   const C = cholesky(schur, q);
-  return sumLogDiagonal(L, p) + sumLogDiagonal(C, q);
+  return { root, positive, negative, L, cross, C,
+    halfLogdet: sumLogDiagonal(L, p) + sumLogDiagonal(C, q) };
+}
+
+export function observedHalfLogdet(Kg, T, curvature) {
+  return observedFactor(Kg, T, curvature).halfLogdet;
 }
 
 // Evidence at a fitted mode (_evidence_at_mode). Returns { evidence, fellBack }.
@@ -830,7 +839,6 @@ class CompareData {
   // P U Pᵀ for the unit kernel U on the compared voices: covariance of compared differences.
   unitDifferences(w) {
     const m = this.index.length;
-    const T = this.pf.length;
     const lengthDistance = w.length * this.space.medianDistance;
     const rawLengthDistance = w.length * (this.space.rawBlock?.medianDistance ?? 1);
     const U = new Float64Array(m * m);
@@ -841,6 +849,12 @@ class CompareData {
           this.rawDistance?.[at], this.rawLinear?.[at], rawLengthDistance);
       }
     }
+    return this.sandwich(U);
+  }
+
+  sandwich(U) {
+    const m = this.index.length;
+    const T = this.pf.length;
     const UA = new Float64Array(m * T);   // U[:, pf] − U[:, ps]
     for (let i = 0; i < m; i++) {
       for (let t = 0; t < T; t++) UA[i * T + t] = U[i * m + this.pf[t]] - U[i * m + this.ps[t]];
@@ -853,6 +867,311 @@ class CompareData {
     }
     return Kg;
   }
+}
+
+// The signed Cholesky factors give R = (I + H Kg)⁻¹ H as a difference of Gram matrices.
+function precisionUpdate({ root, positive, negative, L, cross, C }) {
+  const T = root.length;
+  const p = positive.length;
+  const q = negative.length;
+  const columns = new Float64Array(T * T);
+  for (let j = 0; j < p; j++) {
+    const at = positive[j] * T;
+    columns[at + j] = root[positive[j]];
+    const forward = forwardSolve(L, p, columns.subarray(at, at + p));
+    for (let k = 0; k < q; k++) columns[at + p + k] = -dot(cross[k], forward);
+  }
+  for (let k = 0; k < q; k++) columns[negative[k] * T + p + k] = root[negative[k]];
+  const R = new Float64Array(T * T);
+  for (let i = 0; i < T; i++) {
+    if (q) forwardSolve(C, q, columns.subarray(i * T + p, (i + 1) * T));
+    for (let j = 0; j <= i; j++) {
+      const value = rowDot(columns, i * T, j * T, p)
+        - rowDot(columns, i * T + p, j * T + p, q);
+      R[i * T + j] = R[j * T + i] = value;
+    }
+  }
+  return R;
+}
+
+// Pivoted elimination for the mode response when observed precision is indefinite.
+function solveModeResponse(Kg, curvature, rhs) {
+  const n = rhs.length;
+  const A = Kg.map((value, at) => {
+    const i = Math.floor(at / n);
+    return curvature[i] * value + (at % n === i ? 1 : 0);
+  });
+  const b = rhs.slice();
+  for (let i = 0; i < n; i++) {
+    let pivot = i;
+    for (let j = i + 1; j < n; j++) {
+      if (Math.abs(A[j * n + i]) > Math.abs(A[pivot * n + i])) pivot = j;
+    }
+    if (Math.abs(A[pivot * n + i]) <= EPSILON) return leastSquares(Kg, curvature, rhs);
+    if (pivot !== i) {
+      for (let k = i; k < n; k++) {
+        const a = i * n + k;
+        const c = pivot * n + k;
+        [A[a], A[c]] = [A[c], A[a]];
+      }
+      [b[i], b[pivot]] = [b[pivot], b[i]];
+    }
+    for (let j = i + 1; j < n; j++) {
+      const factor = A[j * n + i] / A[i * n + i];
+      for (let k = i + 1; k < n; k++) A[j * n + k] -= factor * A[i * n + k];
+      b[j] -= factor * b[i];
+    }
+  }
+  return backSolveUpper(A, n, b);
+}
+
+function backSolveUpper(A, n, b) {
+  for (let i = n - 1; i >= 0; i--) {
+    let value = b[i];
+    for (let j = i + 1; j < n; j++) value -= A[i * n + j] * b[j];
+    b[i] = value / A[i * n + i];
+  }
+  return b;
+}
+
+// Minimum-norm response at singular precision, using a one-sided Jacobi SVD.
+// Store columns contiguously for the orthogonalization sweeps.
+function leastSquares(Kg, curvature, rhs) {
+  const n = rhs.length;
+  const A = new Float64Array(n * n);
+  const V = new Float64Array(n * n);
+  for (let i = 0; i < n; i++) {
+    V[i * n + i] = 1;
+    for (let j = 0; j < n; j++) A[i * n + j] = curvature[j] * Kg[j * n + i] + (i === j ? 1 : 0);
+  }
+  for (let sweep = 0; sweep < 30; sweep++) {
+    let changed = false;
+    for (let i = 0; i < n; i++) {
+      for (let j = i + 1; j < n; j++) {
+        const a = i * n;
+        const b = j * n;
+        const aa = rowDot(A, a, a, n);
+        const bb = rowDot(A, b, b, n);
+        const ab = rowDot(A, a, b, n);
+        if (Math.abs(ab) <= EPSILON * Math.sqrt(aa * bb)) continue;
+        const tau = (bb - aa) / (2 * ab);
+        const t = (tau < 0 ? -1 : 1) / (Math.abs(tau) + Math.hypot(1, tau));
+        const c = 1 / Math.hypot(1, t);
+        for (const matrix of [A, V]) {
+          for (let k = 0; k < n; k++) {
+            const x = matrix[a + k];
+            const y = matrix[b + k];
+            matrix[a + k] = c * (x - t * y);
+            matrix[b + k] = c * (y + t * x);
+          }
+        }
+        changed = true;
+      }
+    }
+    if (!changed) break;
+  }
+  const norm2 = rhs.map((_, i) => rowDot(A, i * n, i * n, n));
+  const cutoff = EPSILON * norm2.reduce((max, value) => Math.max(max, value), 0);
+  const out = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    if (norm2[i] <= cutoff) continue;
+    const weight = dot(A.subarray(i * n, (i + 1) * n), rhs) / norm2[i];
+    for (let j = 0; j < n; j++) out[j] += V[i * n + j] * weight;
+  }
+  return out;
+}
+
+function lbfgsBox(objective, x, lower, upper, iterations, start) {
+  let [f, g] = start;
+  const clip = (value, i) => Math.max(lower[i], Math.min(upper[i], value));
+  const history = [];
+  for (let iteration = 0; iteration < iterations; iteration++) {
+    if (Math.max(...x.map((v, i) => Math.abs(v - clip(v - g[i], i)))) < 1e-3) break;
+    const q = g.slice();
+    const alpha = [];
+    for (let k = history.length - 1; k >= 0; k--) {
+      const { s, y, rho } = history[k];
+      alpha[k] = rho * dot(s, q);
+      for (let i = 0; i < q.length; i++) q[i] -= alpha[k] * y[i];
+    }
+    if (history.length) {
+      const { s, y } = history.at(-1);
+      const factor = dot(s, y) / dot(y, y);
+      for (let i = 0; i < q.length; i++) q[i] *= factor;
+    }
+    for (const [k, { s, y, rho }] of history.entries()) {
+      const factor = alpha[k] - rho * dot(y, q);
+      for (let i = 0; i < q.length; i++) q[i] += s[i] * factor;
+    }
+    const direction = value => value.map((v, i) =>
+      (x[i] <= lower[i] && v > 0) || (x[i] >= upper[i] && v < 0) ? 0 : -v);
+    let d = direction(q);
+    if (dot(g, d) >= 0) {
+      history.length = 0;
+      d = direction(g);
+    }
+    const biggest = Math.max(...d.map(Math.abs));
+    if (biggest > 1.5) d = d.map(v => v * (1.5 / biggest));
+    let next, fNew, gNew, s;
+    let accepted = false;
+    for (let step = 1, k = 0; k < 10; k++, step /= 2) {
+      next = x.map((v, i) => clip(v + step * d[i], i));
+      [fNew, gNew] = objective(next);
+      s = next.map((v, i) => v - x[i]);
+      if (fNew <= f + 1e-4 * dot(g, s)) {
+        accepted = true;
+        break;
+      }
+    }
+    if (!accepted) break;
+    const y = gNew.map((v, i) => v - g[i]);
+    const sy = dot(s, y);
+    if (sy > 1e-10) {
+      history.push({ s, y, rho: 1 / sy });
+      if (history.length > 6) history.shift();
+    }
+    const improvement = f - fNew;
+    [x, f, g] = [next, fNew, gNew];
+    if (improvement < 1e-4) break;
+  }
+  return x;
+}
+
+function mixTheta({ scale, linear, nugget, split }) {
+  return [Math.log(scale), Math.log(1 - linear - nugget), Math.log(linear),
+    Math.log(nugget), Math.log(split / (1 - split))];
+}
+
+function mixHyper(theta, base) {
+  const max = Math.max(theta[1], theta[2], theta[3]);
+  const shares = theta.slice(1, 4).map(v => Math.exp(v - max));
+  const total = shares[0] + shares[1] + shares[2];
+  return { ...base, scale: Math.exp(theta[0]), linear: shares[1] / total,
+    nugget: shares[2] / total, split: 1 / (1 + Math.exp(-theta[4])) };
+}
+
+function fitMix(data, y, base, warm, previous, options, workspace) {
+  const center = mixTheta(base);
+  const sd = [options.scalePriorSd, ...Array(4).fill(options.mixPriorSd)];
+  const lower = center.map((v, i) => i ? v - 4 : Math.log(SCALES[0]));
+  const upper = center.map((v, i) => i ? v + 4 : Math.log(SCALES.at(-1)));
+  const T = y.length;
+  const m = data.index.length;
+  const lengthPc = base.length * data.space.medianDistance;
+  const lengthRaw = base.length * data.space.rawBlock.medianDistance;
+  const pcMatern = data.distance.map(v => matern52(v, lengthPc));
+  const rawMatern = data.rawDistance.map(v => matern52(v, lengthRaw));
+  const logPrior = theta => -0.5 * theta.reduce((sum, v, i) => sum + ((v - center[i]) / sd[i]) ** 2, 0);
+  let fallbacks = 0;
+
+  function objective(theta) {
+    const hyper = mixHyper(theta, base);
+    const { wMatern, wLinear, wNugget, scale2, split } = GpSpace.weights(hyper);
+    const matern = pcMatern.map((v, i) => split * v + (1 - split) * rawMatern[i]);
+    const linear = data.linear.map((v, i) => split * v + (1 - split) * data.rawLinear[i]);
+    const U = matern.map((v, i) => wMatern * v + wLinear * linear[i] + (i % (m + 1) === 0 ? wNugget : 0));
+    const Kg = data.sandwich(U).map(v => scale2 * v);
+    const fit = fitMode(Kg, y, warm, base.lapse, true, 80, workspace);
+    warm = fit.a;
+    const { a, g } = fit;
+    const curvature = fit.gradient.map((v, i) => v * (g[i] + v));
+    const slope = new Float64Array(T);
+    const logFisherSlope = new Float64Array(T);
+    for (let i = 0; i < T; i++) {
+      const [, , p, q] = choiceTerms(g[i], base.lapse);
+      const gradient = y[i] > 0 ? p : -q;
+      const observed = gradient * (g[i] + gradient);
+      slope[i] = gradient - observed * (g[i] + 2 * gradient);
+      logFisherSlope[i] = -2 * g[i] - p + q;
+    }
+    let observed;
+    try {
+      observed = observedFactor(Kg, T, curvature);
+    } catch (error) {
+      if (!(error instanceof LinAlgError)) throw error;
+      fallbacks++;
+    }
+    let R, u, halfLogdet;
+    if (observed) {
+      R = precisionUpdate(observed);
+      halfLogdet = observed.halfLogdet;
+      const s2 = new Float64Array(T);
+      const column = new Float64Array(T);
+      for (let i = 0; i < T; i++) {
+        column.set(Kg.subarray(i * T, (i + 1) * T));
+        const variance = Kg[i * T + i] - dot(column, matVec(R, T, column));
+        s2[i] = -0.5 * variance * slope[i];
+      }
+      const correction = matVec(R, T, matVec(Kg, T, s2));
+      u = s2.map((v, i) => v - correction[i]);
+    } else {
+      const { root, L } = fisherFactor(Kg, T, fit.fisher);
+      halfLogdet = sumLogDiagonal(L, T);
+      const s2 = new Float64Array(T);
+      R = new Float64Array(T * T);
+      for (let i = 0; i < T; i++) {
+        const column = new Float64Array(T);
+        column[i] = 1;
+        backSolve(L, T, forwardSolve(L, T, column));
+        s2[i] = -0.5 * (1 - column[i]) * logFisherSlope[i];
+        for (let j = 0; j < T; j++) R[i * T + j] = root[i] * column[j] * root[j];
+      }
+      u = solveModeResponse(Kg, curvature, s2);
+    }
+
+    const alpha = new Float64Array(m);
+    const beta = new Float64Array(m);
+    const left = new Float64Array(m * T);
+    for (let i = 0; i < T; i++) {
+      const f = data.pf[i];
+      const s = data.ps[i];
+      alpha[f] += a[i];
+      alpha[s] -= a[i];
+      beta[f] += u[i];
+      beta[s] -= u[i];
+      for (let j = 0; j < T; j++) {
+        left[f * T + j] += R[i * T + j];
+        left[s * T + j] -= R[i * T + j];
+      }
+    }
+    const back = new Float64Array(m * m);
+    for (let i = 0; i < m; i++) {
+      for (let j = 0; j < T; j++) {
+        back[i * m + data.pf[j]] += left[i * T + j];
+        back[i * m + data.ps[j]] -= left[i * T + j];
+      }
+    }
+    let onUnit = 0, onMatern = 0, onLinear = 0, onNugget = 0, onSplit = 0;
+    for (let i = 0; i < m; i++) {
+      for (let j = 0; j < m; j++) {
+        const k = i * m + j;
+        const G = 0.5 * (alpha[i] * alpha[j] - back[k])
+          + 0.5 * (alpha[i] * beta[j] + beta[i] * alpha[j]);
+        onUnit += G * U[k];
+        onMatern += G * matern[k];
+        onLinear += G * linear[k];
+        if (i === j) onNugget += G;
+        onSplit += G * (wMatern * (pcMatern[k] - rawMatern[k])
+          + wLinear * (data.linear[k] - data.rawLinear[k]));
+      }
+    }
+    const gradient = [2 * scale2 * onUnit, scale2 * wMatern * (onMatern - onUnit),
+      scale2 * wLinear * (onLinear - onUnit), scale2 * wNugget * (onNugget - onUnit),
+      scale2 * split * (1 - split) * onSplit];
+    const evidence = -0.5 * dot(a, g) + fit.logP - halfLogdet;
+    return [-(evidence + logPrior(theta)), gradient.map((v, i) => -v + (theta[i] - center[i]) / sd[i] ** 2)];
+  }
+
+  let x = center;
+  let start = objective(center);
+  if (previous) {
+    const point = mixTheta(previous).map((v, i) => Math.max(lower[i], Math.min(upper[i], v)));
+    const trial = objective(point);
+    if (trial[0] < start[0]) [x, start] = [point, trial];
+  }
+  const optimum = lbfgsBox(objective, x, lower, upper, options.fitIterations, start);
+  return { optimum: mixHyper(optimum, base), center: mixHyper(center, base),
+    logPrior: logPrior(optimum), fallbacks };
 }
 
 // ---- posterior --------------------------------------------------------------------------------
@@ -1082,10 +1401,11 @@ function validateComparison(first, second, choseFirst, n) {
 export class GpModel {
   constructor(space, { lapse = MODEL_LAPSE, evidence = "hessian", lapses = LAPSES, average = "argmax",
     ard = false, learn_mix = false, learnMix = learn_mix, additive = false, inputs = "pc10",
-    retryUnconverged = false, refit_lag = 0, refitLag = refit_lag } = {}) {
+    mix_prior_sd = 1, mixPriorSd = mix_prior_sd, scale_prior_sd = 1, scalePriorSd = scale_prior_sd,
+    fit_iterations = 12, fitIterations = fit_iterations, retryUnconverged = false, refit_lag = 0, refitLag = refit_lag } = {}) {
     if (average !== "argmax") throw new Error("only average = 'argmax' is ported (BMA: see refit)");
-    if (ard || learnMix || additive || !["pc10", "pc10+raw"].includes(inputs)) {
-      throw new Error("ard, learnMix, additive and inputs other than pc10 or pc10+raw are not ported yet");
+    if (ard || additive || !["pc10", "pc10+raw"].includes(inputs)) {
+      throw new Error("ard, additive and inputs other than pc10 or pc10+raw are not ported yet");
     }
     if (inputs === "pc10+raw" && !space.rawBlock) throw new Error("pc10+raw needs the raw measurements");
     if (typeof lapse === "string" ? lapse !== "fit" : !validLapse(lapse)) throw new Error(`invalid lapse ${lapse}`);
@@ -1097,10 +1417,23 @@ export class GpModel {
     if (typeof retryUnconverged !== "boolean") throw new Error("retryUnconverged must be a boolean");
     if (!Number.isSafeInteger(refitLag) || refitLag < 0) throw new Error("refitLag must be a nonnegative integer");
     if (refitLag && (lapse === "fit" || retryUnconverged)) {
-      throw new Error("refitLag requires a fixed lapse and the benchmark's grid scoring");
+      throw new Error("refitLag requires a fixed lapse and the benchmark's refit scoring");
     }
     this.options = { lapse, evidence, lapses, average, retryUnconverged, refitLag };
     if (inputs === "pc10+raw") this.options.inputs = inputs;
+    if (learnMix) {
+      if (inputs !== "pc10+raw" || evidence !== "ep" || lapse !== MODEL_LAPSE || retryUnconverged) {
+        throw new Error("learnMix requires pc10+raw, EP, fixed lapse 0.04 and benchmark scoring");
+      }
+      if (![mixPriorSd, scalePriorSd].every(sd => Number.isFinite(sd) && sd > 0)) {
+        throw new Error("prior standard deviations must be finite and positive");
+      }
+      if (!Number.isSafeInteger(fitIterations) || fitIterations < 0) {
+        throw new Error("fitIterations must be a nonnegative integer");
+      }
+      Object.assign(this.options, { learnMix, mixPriorSd, scalePriorSd, fitIterations });
+    }
+    this._lastSearch = null;
     this.evidence = evidence;
     this.evidenceFallbacks = 0;
     this.first = [];
@@ -1178,18 +1511,19 @@ export class GpModel {
     this.y.push(choseFirst ? 1.0 : -1.0);
   }
 
-  // The worker can start a grid search on a snapshot and supply a getter for its
+  // The worker can start a refit search on a snapshot and supply a getter for its
   // result. Only the comparison where this result is due needs to await it.
   _append(first, second, choseFirst, startRefit) {
     this._record(first, second, choseFirst);
     if (REFIT_AT.has(this.T)) {
       let getResult;
       if (startRefit) {
-        getResult = startRefit();
+        getResult = startRefit(this._lastSearch);
       } else {
-        const selection = this._selectRefit();
+        const selection = this._selectRefit(this._lastSearch?.()?.searchState);
         getResult = () => selection;
       }
+      if (this.options.learnMix) this._lastSearch = getResult;
       this._pendingRefits.push({ at: this.T, getResult });
     }
     const pending = this._pendingRefits[0];
@@ -1235,12 +1569,14 @@ export class GpModel {
   }
 
   refit() {
-    this._applyRefit(this._selectRefit());
+    const selection = this._selectRefit(this._lastSearch?.()?.searchState);
+    if (this.options.learnMix) this._lastSearch = () => selection;
+    this._applyRefit(selection);
   }
 
-  // Score the full grid (Model._refit_options) without changing the serving model.
+  // Score the refit candidates (Model._refit_options) without changing the serving model.
   // The Laplace warm-start chain determines the fallback scores and the selected mode.
-  _selectRefit() {
+  _selectRefit(searchState) {
     const T = this.y.length;
     const y = Float64Array.from(this.y);
     const timing = { kernel: 0, mode: 0, evidence: 0, posterior: 0, epBasis: 0, epSites: 0, epRebuild: 0 };
@@ -1262,14 +1598,23 @@ export class GpModel {
     let unitKg;
     let basis;
     let epBuffers;
-    for (const hyper of this.refitCandidates()) {
+    const evaluated = new Map();
+    let continuousFallbacks = 0;
+    const evaluate = (hyper, logPrior = 0) => {
+      const key = JSON.stringify([hyper.length, hyper.linear, hyper.nugget, hyper.split ?? null,
+        hyper.scale, hyper.lapse]);
+      if (this.options.learnMix && evaluated.has(key)) {
+        const candidate = evaluated.get(key);
+        candidate.logPrior = logPrior;
+        return candidate;
+      }
       const geometry = JSON.stringify([hyper.length, hyper.linear, hyper.nugget, hyper.split ?? null]);
       if (geometry !== geometryKey) {
         geometryKey = geometry;
         unitKg = data.unitDifferences(GpSpace.weights(hyper));
         scale2 = 0;
         basis = null;
-        if (this.evidence === "ep") {
+        if (this.evidence === "ep" && !this.options.learnMix) {
           lap("kernel");
           try {
             basis = epBasis(unitKg, T);
@@ -1294,25 +1639,53 @@ export class GpModel {
       const fit = fitMode(Kg, y, warm ? start : null, hyper.lapse, true, 80, workspace);
       lap("mode");
       let ep = null;
-      if (basis) {
+      if (basis || this.options.learnMix) {
         try {
-          ep = fitEp(basis, y, hyper.lapse, { scale: hyper.scale, timing, workspace: epBuffers.workspace });
+          ep = this.options.learnMix
+            ? fitEp(epBasis(Kg, T), y, hyper.lapse, { timing })
+            : fitEp(basis, y, hyper.lapse, { scale: hyper.scale, timing, workspace: epBuffers.workspace });
         } catch (error) {
           if (!(error instanceof LinAlgError)) throw error;
         }
       }
       warm = fit.a;
       warmScale = hyper.scale;
-      candidates.push({ hyper, fit, ep, rank: basis?.rank, retried: false, ...refitScore(Kg, fit, this.evidence, ep) });
+      const candidate = { hyper, fit, ep, rank: basis?.rank, retried: false, logPrior,
+        ...refitScore(Kg, fit, this.evidence, ep) };
+      candidates.push(candidate);
+      if (this.options.learnMix) evaluated.set(key, candidate);
       lap("evidence");
+      return candidate;
+    };
+
+    let mix;
+    let finalists = candidates;
+    const select = list => list.reduce((best, c) =>
+      c.evidence + c.logPrior > best.evidence + best.logPrior ? c : best);
+    if (this.options.learnMix) {
+      let choice = { ...DEFAULT_HYPER, ...searchState?.seed, ...this._extrasStart() };
+      let seedFit;
+      for (const [name, values] of [
+        ["length", this.space.lengths], ["nugget", NUGGETS], ["split", [0.25, 0.5, 0.75]], ["scale", SCALES],
+      ]) {
+        seedFit = select(values.map(value => evaluate({ ...choice, [name]: value })));
+        choice = seedFit.hyper;
+      }
+      const fit = fitMix(data, y, choice, seedFit.fit.a, searchState?.optimum, this.options, workspace);
+      lap("mode");
+      continuousFallbacks = fit.fallbacks;
+      evaluated.clear();
+      finalists = [evaluate(fit.optimum, fit.logPrior), evaluate(fit.center)];
+      mix = { seed: choice, optimum: fit.optimum };
+    } else {
+      for (const hyper of this.refitCandidates()) evaluate(hyper);
     }
 
     // Python scores the 80-step result and continues that mode for the published posterior.
     // By default JS does the same, so it makes the choices the benchmark measured. With
     // retryUnconverged, competitive capped fits are refit before committing to the winner;
     // that can change the chosen setting relative to Python (off until benchmarked).
-    const select = () => candidates.reduce((best, c) => c.evidence > best.evidence ? c : best);
-    let best = select();
+    let best = select(finalists);
     while (this.options.retryUnconverged) {
       const candidate = candidates.find(c => !c.fit.converged && !c.retried && c.evidence >= best.evidence - 1e-3);
       if (!candidate) break;
@@ -1324,11 +1697,13 @@ export class GpModel {
       lap("mode");
       Object.assign(candidate, refitScore(Kg, candidate.fit, this.evidence, candidate.ep));
       lap("evidence");
-      best = select();
+      best = select(finalists);
     }
     return {
       T, chosen: best.hyper, timing,
-      mode: best.fit.a, score: best.evidence, fallbacks: candidates.filter(c => c.fellBack).length,
+      ...(mix && { searchState: mix }),
+      mode: best.fit.a, score: best.evidence,
+      fallbacks: continuousFallbacks + candidates.filter(c => c.fellBack).length,
       candidates: candidates.map(({ hyper, evidence, fellBack, method, fit, ep, rank, retried }) => ({
         hyper, evidence, fellBack, method, converged: fit.converged, residual: fit.residual, retried,
         ...(this.evidence === "ep" && { epConverged: ep?.converged ?? false, epSweeps: ep?.sweeps ?? 0, rank }),
@@ -1373,7 +1748,8 @@ export class GpModel {
     const lag = this.options.refitLag;
     let last = 0;
     for (const at of REFIT_AT) if (at + lag <= comparisons.length && at > last) last = at;
-    if (!lag || !last) return 0;
+    // Learned mix needs all earlier search results to reproduce the profile and optimizer starts.
+    if (!lag || !last || this.options.learnMix) return 0;
     const recordTo = last + lag - 1;
     for (let i = 0; i < recordTo; i++) {
       this._record(...comparisons[i]);
@@ -1394,7 +1770,7 @@ export class GpModel {
   restore(comparisons) {
     if (this.T) throw new Error("restore needs a model with no comparisons yet");
     validateComparisons(comparisons, this.space.n);
-    if (this.options.refitLag) {
+    if (this.options.refitLag || this.options.learnMix) {
       const start = this._recordLagPrefix(comparisons);
       for (let i = start; i < comparisons.length; i++) this._append(...comparisons[i]);
       return this;

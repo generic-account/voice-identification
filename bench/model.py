@@ -34,8 +34,8 @@ bench/tests/test_model.py). Each option is independent:
 - inputs=         "pc10" (default), "raw", "pc10+raw", "rawpca<k>" (gp only).
                   "pc10+raw" uses equal block weights unless learn_mix is on.
 - additive=True   adds a first-order additive Matern component (gp only).
-- refit_lag=0    apply each grid winner at its refit count plus this many comparisons
-                  (fixed lapse and discrete argmax only). See Model.add.
+- refit_lag=0    apply each refit winner at its refit count plus this many comparisons
+                  (fixed lapse, argmax, and no ARD). See Model.add.
 
 Tuning knobs (keyword only): bma_max, bma_min, ard_prior_sd, mix_prior_sd,
 scale_prior_sd, fit_iterations, lapses.
@@ -730,8 +730,8 @@ class Model:
             raise ValueError("ard, learn_mix, additive and inputs apply to the gp family only")
         if isinstance(refit_lag, bool) or not isinstance(refit_lag, Integral) or refit_lag < 0:
             raise ValueError("refit_lag must be a nonnegative integer")
-        if refit_lag and (average != "argmax" or ard or learn_mix or lapse == "fit"):
-            raise ValueError("refit_lag requires discrete argmax with a fixed lapse")
+        if refit_lag and (average != "argmax" or ard or lapse == "fit"):
+            raise ValueError("refit_lag requires argmax with a fixed lapse")
         self.refit_lag = int(refit_lag)
         self.refit_applications = []
         self._pending_refits = []

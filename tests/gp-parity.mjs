@@ -52,7 +52,17 @@ export function compareCase(space, testCase) {
     if (!point) return;
     const where = `${testCase.name} T=${point.T}`;
     const post = model.posterior;
-    if (!sameHyper(model.hyper, point.hyper)) {
+    const trackHyper = (name, actual, expected) => {
+      const keys = Object.keys(expected).sort();
+      if (!actual || JSON.stringify(Object.keys(actual).sort()) !== JSON.stringify(keys)) {
+        mismatches.push(`${where}: ${name} keys differ`);
+        return;
+      }
+      errors[name] = Math.max(errors[name] ?? 0,
+        ...keys.map(key => maxRelative([actual[key]], [expected[key]])));
+    };
+    if (options.learn_mix) trackHyper("hyper", model.hyper, point.hyper);
+    else if (!sameHyper(model.hyper, point.hyper)) {
       mismatches.push(`${where}: hyper ${JSON.stringify(model.hyper)} vs ${JSON.stringify(point.hyper)}`);
     }
     if (model.lapse !== point.lapse) mismatches.push(`${where}: lapse ${model.lapse} vs ${point.lapse}`);
@@ -72,6 +82,12 @@ export function compareCase(space, testCase) {
     const refitAt = point.T - (options.refit_lag ?? 0);
     const scored = byT.get(refitAt);
     if (scored?.refit) {
+      if (scored.mix) {
+        const search = model.lastRefit?.searchState;
+        if (!search || !sameHyper(search.seed, scored.mix.seed)) mismatches.push(`${where}: discrete seed differs`);
+        trackHyper("optimum", search?.optimum, scored.mix.optimum);
+        return;
+      }
       const candidates = model.lastRefit?.T === refitAt ? model.lastRefit.candidates : [];
       if (candidates.length !== scored.candidates.length) {
         mismatches.push(`${where}: ${candidates.length} candidates vs ${scored.candidates.length}`);

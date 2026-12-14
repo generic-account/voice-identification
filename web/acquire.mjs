@@ -61,6 +61,11 @@ export const FINALISTS = Object.freeze({
     name: "mix-bald50-modes50-w40+ep-raw", model: "gp", rule: "mix", epsilon: 0.15,
     rule_options: { warmup: 40, mix: { bald: 0.5, modes: 0.5 } }, model_options: { evidence: "ep", inputs: "pc10+raw" },
   }),
+  "mix-bald50-modes50-w40+ep-rawmix": Object.freeze({
+    name: "mix-bald50-modes50-w40+ep-rawmix", model: "gp", rule: "mix", epsilon: 0.15,
+    rule_options: { warmup: 40, mix: { bald: 0.5, modes: 0.5 } },
+    model_options: { evidence: "ep", inputs: "pc10+raw", learn_mix: true },
+  }),
   "tt-b0.5-e0.15-cov+ep": Object.freeze({
     name: "tt-b0.5-e0.15-cov+ep", model: "gp", rule: "top-two-thompson", epsilon: 0.15,
     rule_options: { explore: "coverage", "top-two-thompson": { beta: 0.5 } }, model_options: { evidence: "ep" },

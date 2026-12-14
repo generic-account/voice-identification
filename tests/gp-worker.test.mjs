@@ -17,8 +17,8 @@ function localRefitter(inputs) {
   const handle = createRefitMessageHandler(message => { reply = structuredClone(message); });
   handle({ ...inputs, type: "init" });
   return {
-    select(comparisons) {
-      handle(structuredClone({ type: "selectRefit", comparisons }));
+    select(comparisons, searchState) {
+      handle(structuredClone({ type: "selectRefit", comparisons, searchState }));
       if (reply.error) throw new Error(reply.error);
       return reply.result;
     },
@@ -292,6 +292,42 @@ test("raw finalist uses the mixed kernel through refit selection, restore and ru
   const modelCov = model.posterior.covariance([0, 1, 2, 3, 4]);
   const viewCov = new PosteriorView(model).covariance();
   for (let i = 0; i < modelCov.length; i++) assert.ok(Math.abs(modelCov[i] - viewCov[i]) < 1e-12);
+});
+
+test("learned mix restores and applies overlapping refits with the same search chain", async () => {
+  const raw = Float64Array.of(2, 4, 0, -1, 1, -2, -1, 2, -2, 0);
+  const rawNames = ["Loudness, mean", "Pitch"];
+  const strategy = "mix-bald50-modes50-w40+ep-rawmix";
+  const space = new GpSpace(pcs, pcs.length, undefined, { raw, rawNames });
+  const comparisons = [...history, ...history.map(([a, b, chose]) => [a, b, !chose])].slice(0, 39);
+  const options = parseStrategy(strategy).modelOptions;
+  const direct = new GpModel(space, options);
+  const explicitZero = new GpModel(space, { ...options, refitLag: 0 });
+  const lagged = new GpModel(space, { ...options, refitLag: DEFAULT_REFIT_LAG });
+  for (const vote of comparisons) {
+    for (const model of [direct, explicitZero, lagged]) model.add(...vote);
+    assert.deepEqual(direct.hyper, explicitZero.hyper);
+    assert.deepEqual(direct.posterior.mean, explicitZero.posterior.mean);
+    assert.deepEqual(direct._lastSearch?.().searchState, lagged._lastSearch?.().searchState);
+  }
+  for (const [refitLag, expected] of [[0, direct], [DEFAULT_REFIT_LAG, lagged]]) {
+    const restored = new GpModel(space, { ...options, refitLag }).restore(comparisons);
+    assert.deepEqual(restored.hyper, expected.hyper);
+    assert.deepEqual(restored.posterior.mean, expected.posterior.mean);
+    const send = harness();
+    assert.equal((await send({ type: "init", pcs, raw, rawNames, strategy, options: { refitLag } })).error, undefined);
+    for (const [revision, votes] of [[1, comparisons.slice(0, 22)], [2, comparisons],
+      [3, comparisons.map(([a, b, chose], i) => [a, b, i === 0 ? !chose : chose])]]) {
+      const reference = new GpModel(space, { ...options, refitLag }).restore(votes);
+      assert.equal((await send({ type: "comparisons", revision, comparisons: votes })).error, undefined);
+      assert.deepEqual((await send({ type: "query", query: "hyper" })).result, reference.hyper);
+      assert.deepEqual((await send({ type: "query", query: "mean" })).result, reference.posterior.mean);
+      assert.deepEqual((await send({ type: "query", query: "refits" })).result, reference.refitApplications);
+      const modelCov = reference.posterior.covariance([0, 1, 2, 3, 4]);
+      const viewCov = new PosteriorView(reference).covariance();
+      for (let i = 0; i < modelCov.length; i++) assert.ok(Math.abs(modelCov[i] - viewCov[i]) < 1e-12);
+    }
+  }
 });
 
 test("a failed refit leaves the committed revision readable and can be retried", async () => {

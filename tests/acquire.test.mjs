@@ -34,9 +34,13 @@ function pool(n, seed = "pool", d = 4) {
 }
 
 function session(rows, strategy, count, seed = "session") {
-  const space = new GpSpace(rows);
+  const options = strategy.modelOptions ?? parseStrategy(strategy).modelOptions;
+  const rawInputs = options.inputs === "pc10+raw"
+    ? { raw: Float64Array.from(pool(rows.length, "raw", 3).flat()), rawNames: ["A", "B", "C"] }
+    : {};
+  const space = new GpSpace(rows, rows.length, undefined, rawInputs);
   const geometry = new PoolGeometry(rows);
-  const model = new GpModel(space, { evidence: "ep" });
+  const model = new GpModel(space, { evidence: "ep", ...options });
   const roots = new RootCache();
   const answers = makeRng(`${seed}:answers`);
   const history = [];
@@ -53,7 +57,7 @@ function session(rows, strategy, count, seed = "session") {
 }
 
 test("the finalists parse from the Python config and match FINALISTS", () => {
-  const configs = JSON.parse(readFileSync(new URL("../bench/configs/round2-tune4-upgrades.json", import.meta.url), "utf8"));
+  const configs = JSON.parse(readFileSync(new URL("../bench/configs/round2-final.json", import.meta.url), "utf8"));
   for (const name of Object.keys(FINALISTS)) {
     const config = configs.find(c => c.name === name);
     assert.deepEqual(parseStrategy(config), parseStrategy(name));

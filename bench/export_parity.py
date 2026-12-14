@@ -82,6 +82,8 @@ class Recorder:
         self.scores = []
         self.original = gp._evidence_at_mode
         self.original_score = model._refit_score
+        self.original_continuous = model._fit_continuous
+        self.mix = None
 
     def __call__(self, Kg, fit, evidence, on_fallback=None, fisher_factor=None):
         fell = []
@@ -110,14 +112,23 @@ class Recorder:
                                 negative=call["negative"] if call else 0))
         return evidence
 
+    def continuous(self, data, base, warm):
+        theta, center, sd, lower, upper = self.original_continuous(data, base, warm)
+        self.mix = dict(seed=base, optimum=self.model._from_theta(theta, base))
+        return theta, center, sd, lower, upper
+
     def __enter__(self):
         gp._evidence_at_mode = self
         self.model._refit_score = self.score
+        if self.model.options["learn_mix"]:
+            self.model._fit_continuous = self.continuous
         return self
 
     def __exit__(self, *exc):
         gp._evidence_at_mode = self.original
         del self.model._refit_score
+        if self.model.options["learn_mix"]:
+            del self.model._fit_continuous
 
 
 def grid(kernels, model):
@@ -142,14 +153,14 @@ def run_case(name, pcs, options, comparisons, checkpoints, pair_seed, *, raw=Non
     lag = model.refit_lag
     for T, comparison in enumerate(comparisons, 1):
         refit = T in gp.Model.REFIT_AT
-        candidates = grid(kernels, model) if refit else []
+        candidates = grid(kernels, model) if refit and not options.get("learn_mix") else []
         with Recorder(model) as recorder:
             model.add(*comparison)
-        if len(recorder.scores) != len(candidates) or not recorder.calls:
+        if (recorder.mix is None and len(recorder.scores) != len(candidates)) or not recorder.calls:
             raise RuntimeError(f"{name} T={T}: expected {len(candidates)} grid scores and a posterior call")
         negative_seen += sum(call["signed"] for call in recorder.calls)
         scored = [dict(hyper=hyper, **score) for hyper, score in zip(candidates, recorder.scores)]
-        if refit:
+        if candidates:
             best = max(scored, key=lambda item: item["evidence"])  # first maximum, as the stable sort
             selected = model._pending_refits[-1][1] if lag else model.hyper
             if best["hyper"] != selected:
@@ -167,6 +178,8 @@ def run_case(name, pcs, options, comparisons, checkpoints, pair_seed, *, raw=Non
             pair_variance=variance.tolist(), choice_probability=probability.tolist(),
             covariance=covariance.tolist(), candidates=scored,
         ))
+        if recorder.mix is not None:
+            out[-1]["mix"] = recorder.mix
     case = dict(name=name, options=options, comparisons=comparisons, pairs=[pf.tolist(), ps.tolist()],
                 covariance_voices=sub.tolist(), checkpoints=out, negative_curvature_fits=negative_seen)
     if lag:
@@ -310,15 +323,26 @@ def synthetic_raw(pcs):
         run_case("small-pc10+raw-ep-lag-3", pcs, {**options, "refit_lag": 3}, comparisons[:23],
                  range(1, 24), pair_seed=114, raw=raw, raw_names=raw_names),
     ]
+    for lag in (0, 3):
+        refits = {at for at in gp.Model.REFIT_AT if at + lag <= len(comparisons)}
+        checkpoints = set(CHECKPOINTS) | refits | {at + lag for at in refits}
+        cases.append(run_case(f"small-pc10+raw-ep-mix-lag-{lag}", pcs,
+                              {**options, "learn_mix": True, "refit_lag": lag}, comparisons,
+                              checkpoints, pair_seed=115,
+                              raw=raw, raw_names=raw_names))
     write(FIXTURES / "gp-parity-raw.json", dict(
         source="bench/export_parity.py", explorer=dict(axes=axes, voices=voices),
         raw=raw.tolist(), raw_names=raw_names, cases=cases))
 
 
-def real_raw(voices, out):
+def real_raw(voices, out, learn_mix=False):
     pool = load_pool(voices)
-    case = run_case("real-pc10+raw-ep", pool.pcs, dict(lapse=0.04, evidence="ep", inputs="pc10+raw"),
-                    make_comparisons(pool.pcs, 100, seed=5), (100,), pair_seed=110,
+    options = dict(lapse=0.04, evidence="ep", inputs="pc10+raw")
+    if learn_mix:
+        options["learn_mix"] = True
+    checkpoints = gp.Model.REFIT_AT if learn_mix else (100,)
+    case = run_case("real-pc10+raw-ep" + ("-mix" if learn_mix else ""), pool.pcs, options,
+                    make_comparisons(pool.pcs, 100, seed=5), checkpoints, pair_seed=110,
                     raw=pool.raw, raw_names=pool.raw_names)
     write(Path(out), dict(ids=pool.ids, pcs=pool.pcs.tolist(), raw=pool.raw.tolist(),
                           raw_names=pool.raw_names, cases=[case]))
@@ -342,18 +366,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--voices", help="real voices.json: write a real-pool reference to --out")
     parser.add_argument("--out", help="output path for --voices (outside the repo; never commit it)")
-    parser.add_argument("--raw", action="store_true", help="export only real-pool pc10+raw parity")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--raw", action="store_true", help="export only real-pool pc10+raw parity")
+    modes.add_argument("--rawmix", action="store_true", help="export real-pool learned mix parity through T=100")
     parser.add_argument("--refit-lag", type=int, help="export only a lagged real-pool EP case")
     args = parser.parse_args()
     if args.refit_lag is not None and (not args.voices or args.refit_lag < 1):
         parser.error("--refit-lag needs --voices and a positive integer")
-    if args.raw and (not args.voices or args.refit_lag is not None):
-        parser.error("--raw needs --voices and cannot be combined with --refit-lag")
+    if (args.raw or args.rawmix) and (not args.voices or args.refit_lag is not None):
+        parser.error("--raw/--rawmix needs --voices and cannot be combined with --refit-lag")
     if args.voices:
         if not args.out:
             parser.error("--voices needs --out")
-        if args.raw:
-            real_raw(args.voices, args.out)
+        if args.raw or args.rawmix:
+            real_raw(args.voices, args.out, args.rawmix)
         else:
             real(args.voices, args.out, args.refit_lag)
     else:

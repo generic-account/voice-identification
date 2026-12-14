@@ -32,19 +32,19 @@ import { VARIANTS, shortlists } from "./shortlist.mjs";
 export const DEFAULT_REFIT_LAG = 18;
 
 class RefitClient extends GpClient {
-  async select(comparisons) {
-    return (await this._send("selectRefit", { comparisons })).result;
+  async select(comparisons, searchState) {
+    return (await this._send("selectRefit", { comparisons, searchState })).result;
   }
 }
 
 // Score a prefix in this worker (slower for the listener: it blocks pair queries).
-export function selectRefitHere(inputs, comparisons) {
+export function selectRefitHere(inputs, comparisons, searchState) {
   const model = new GpModel(new GpSpace(inputs.pcs, inputs.n, inputs.d, inputs), inputs.options);
   for (const comparison of comparisons) model._record(...comparison);
-  return model._selectRefit();
+  return model._selectRefit(searchState);
 }
 
-// Grid searches run in a nested worker. If it cannot start or fails, retry once with a new
+// Refit searches run in a nested worker. If it cannot start or fails, retry once with a new
 // one, then score in this worker for the rest of the session so the model keeps refitting.
 function createWorkerRefitter(inputs) {
   let client;
@@ -57,18 +57,18 @@ function createWorkerRefitter(inputs) {
     if (failures === 2) console.warn("GP refit worker failed; scoring refits in the model worker.", error);
   };
   return {
-    async select(comparisons) {
-      if (failures >= 2 || typeof Worker === "undefined") return selectRefitHere(inputs, comparisons);
+    async select(comparisons, searchState) {
+      if (failures >= 2 || typeof Worker === "undefined") return selectRefitHere(inputs, comparisons, searchState);
       try {
         if (!client || client.failure) {
           client = new RefitClient(new Worker(new URL("./gp-refit-worker.mjs", import.meta.url), { type: "module" }));
           ready = client.init(inputs);
         }
         await ready;
-        return await client.select(comparisons);
+        return await client.select(comparisons, searchState);
       } catch (error) {
         drop(error);
-        return this.select(comparisons);
+        return this.select(comparisons, searchState);
       }
     },
     close() { client?.close(); },
@@ -77,11 +77,17 @@ function createWorkerRefitter(inputs) {
 
 // Start scoring now, but only ask for the result once it is due. A failed
 // request is eligible for retry if the caller retries the comparison revision.
-function startRefit(refitter, comparisons) {
+function startRefit(refitter, comparisons, previous) {
   let result;
   const getResult = () => {
     if (!result) {
-      result = Promise.resolve().then(() => refitter.select(comparisons)).catch(error => {
+      result = Promise.resolve().then(async () => {
+        // A learned mix uses the preceding search even if its application is still pending.
+        const state = (await previous?.())?.searchState;
+        const selection = await refitter.select(comparisons, state);
+        previous = null;
+        return selection;
+      }).catch(error => {
         result = null;
         throw error;
       });
@@ -254,14 +260,14 @@ export function createGpMessageHandler(post, createRefitter = createWorkerRefitt
             }) : new GpModel(model.space, model.options);
             const nextRefitter = hasPrefix ? refitter : createRefitter(pool);
             try {
-              if (!next.T && !next.options.refitLag) {
+              if (!next.T && !next.options.refitLag && !next.options.learnMix) {
                 // Without a lag, only the last scheduled refit affects the restored state.
                 next.restore(comparisons);
               }
               // A fresh history skips refits that a later lagged application supersedes.
               if (!next.T) next._recordLagPrefix(comparisons, at => startRefit(nextRefitter, comparisons.slice(0, at)));
               for (let i = next.T; i < comparisons.length; i++) {
-                const wait = next._append(...comparisons[i], () => startRefit(nextRefitter, comparisons.slice(0, i + 1)));
+                const wait = next._append(...comparisons[i], previous => startRefit(nextRefitter, comparisons.slice(0, i + 1), previous));
                 if (wait) await wait;
               }
             } catch (error) {
