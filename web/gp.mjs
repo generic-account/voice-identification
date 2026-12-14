@@ -1263,7 +1263,7 @@ export class GpModel {
     let basis;
     let epBuffers;
     for (const hyper of this.refitCandidates()) {
-      const geometry = JSON.stringify([hyper.length, hyper.linear, hyper.nugget]);
+      const geometry = JSON.stringify([hyper.length, hyper.linear, hyper.nugget, hyper.split ?? null]);
       if (geometry !== geometryKey) {
         geometryKey = geometry;
         unitKg = data.unitDifferences(GpSpace.weights(hyper));
