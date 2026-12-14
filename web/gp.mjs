@@ -1026,10 +1026,12 @@ function validateComparison(first, second, choseFirst, n) {
 // Refit the gp kernel by evidence as comparisons arrive (Model with options, discrete path).
 //
 // options: lapse (number or "fit"), evidence ("ep", "hessian" or "fisher"; default "hessian"),
-// lapses (the "fit" grid), average ("argmax" only). EP uses a fixed lapse (default 0.04).
+// lapses (the "fit" grid), average ("argmax" only), refitLag (default 0).
+// EP uses a fixed lapse (default 0.04). refit_lag is the benchmark config spelling.
 export class GpModel {
   constructor(space, { lapse = MODEL_LAPSE, evidence = "hessian", lapses = LAPSES, average = "argmax",
-    ard = false, learnMix = false, additive = false, inputs = "pc10", retryUnconverged = false } = {}) {
+    ard = false, learn_mix = false, learnMix = learn_mix, additive = false, inputs = "pc10",
+    retryUnconverged = false, refit_lag = 0, refitLag = refit_lag } = {}) {
     if (average !== "argmax") throw new Error("only average = 'argmax' is ported (BMA: see refit)");
     if (ard || learnMix || additive || inputs !== "pc10") {
       throw new Error("ard, learnMix, additive and non-pc10 inputs are not ported yet");
@@ -1041,13 +1043,19 @@ export class GpModel {
     if (!lapses.length || !lapses.every(validLapse)) throw new Error("lapses must supply valid lapses");
     this.space = space;
     if (typeof retryUnconverged !== "boolean") throw new Error("retryUnconverged must be a boolean");
-    this.options = { lapse, evidence, lapses, average, retryUnconverged };
+    if (!Number.isSafeInteger(refitLag) || refitLag < 0) throw new Error("refitLag must be a nonnegative integer");
+    if (refitLag && (lapse === "fit" || retryUnconverged)) {
+      throw new Error("refitLag requires a fixed lapse and the benchmark's grid scoring");
+    }
+    this.options = { lapse, evidence, lapses, average, retryUnconverged, refitLag };
     this.evidence = evidence;
     this.evidenceFallbacks = 0;
     this.first = [];
     this.second = [];
     this.y = [];
     this.lastRefit = null;
+    this.refitApplications = [];
+    this._pendingRefits = [];
     let lapseNow = lapse === "fit" ? MODEL_LAPSE : lapse;
     if (lapse === "fit" && !lapses.includes(lapseNow)) lapseNow = lapses[0];
     this._lapseNow = lapseNow;
@@ -1117,13 +1125,32 @@ export class GpModel {
     this.y.push(choseFirst ? 1.0 : -1.0);
   }
 
-  _append(first, second, choseFirst) {
+  // The worker can start a grid search on a snapshot and supply a getter for its
+  // result. Only the comparison where this result is due needs to await it.
+  _append(first, second, choseFirst, startRefit) {
     this._record(first, second, choseFirst);
-    if (REFIT_AT.has(this.y.length)) {
-      this.refit();
-      return;
+    if (REFIT_AT.has(this.T)) {
+      let getResult;
+      if (startRefit) {
+        getResult = startRefit();
+      } else {
+        const selection = this._selectRefit();
+        getResult = () => selection;
+      }
+      this._pendingRefits.push({ at: this.T, getResult });
     }
-    this._update();
+    const pending = this._pendingRefits[0];
+    if (pending && this.T - pending.at === this.options.refitLag) {
+      const apply = selection => {
+        this._applyRefit(selection);
+        this._pendingRefits.shift();
+      };
+      const selection = pending.getResult();
+      if (selection instanceof Promise) return selection.then(apply);
+      apply(selection);
+    } else {
+      this._update();
+    }
   }
 
   // One more comparison under the current setting (Model._add_options, one member).
@@ -1150,9 +1177,13 @@ export class GpModel {
     }
   }
 
-  // Score the full grid (Model._refit_options). Even with EP, the Laplace warm-start
-  // chain follows Python: it determines the fallback scores and the selected posterior.
   refit() {
+    this._applyRefit(this._selectRefit());
+  }
+
+  // Score the full grid (Model._refit_options) without changing the serving model.
+  // The Laplace warm-start chain determines the fallback scores and the selected mode.
+  _selectRefit() {
     const T = this.y.length;
     const y = Float64Array.from(this.y);
     const timing = { kernel: 0, mode: 0, evidence: 0, posterior: 0, epBasis: 0, epSites: 0, epRebuild: 0 };
@@ -1238,13 +1269,9 @@ export class GpModel {
       lap("evidence");
       best = select();
     }
-    this.evidenceFallbacks += candidates.filter(c => c.fellBack).length;
-    this._lapseNow = best.hyper.lapse;
-    this._setHyper(best.hyper);
-    this._rebuild(best.fit.a, this.evidence === "ep" ? best.evidence : undefined);
-    lap("posterior");
-    this.lastRefit = {
+    return {
       T, chosen: best.hyper, timing,
+      mode: best.fit.a, score: best.evidence, fallbacks: candidates.filter(c => c.fellBack).length,
       candidates: candidates.map(({ hyper, evidence, fellBack, method, fit, ep, rank, retried }) => ({
         hyper, evidence, fellBack, method, converged: fit.converged, residual: fit.residual, retried,
         ...(this.evidence === "ep" && { epConverged: ep?.converged ?? false, epSweeps: ep?.sweeps ?? 0, rank }),
@@ -1252,26 +1279,71 @@ export class GpModel {
     };
   }
 
+  _applyRefit({ mode, score, fallbacks, ...refit }) {
+    const started = gpClock();
+    this.evidenceFallbacks += fallbacks;
+    this._lapseNow = refit.chosen.lapse;
+    this._setHyper(refit.chosen);
+    // The prefix's mode and EP evidence are for a different data set. Rebuild
+    // a lagged posterior from zero and report Fisher evidence on all its votes.
+    if (this.T > refit.T) this._rebuild(null, undefined, "fisher");
+    else this._rebuild(mode, this.evidence === "ep" ? score : undefined);
+    this.lastRefit = { ...refit, timing: { ...refit.timing, posterior: gpClock() - started } };
+    this.refitApplications.push({ refitAt: refit.T, appliedAt: this.T });
+  }
+
   // KA for every comparison under the current setting, then the posterior at `warm`
   // (Model._set_members).
-  _rebuild(warm, refitEvidence) {
+  _rebuild(warm, refitEvidence, evidence = this.evidence) {
     const T = this.y.length;
     this._capacity = 0;
     this._ensureCapacity(T, false);
     const cache = new Map();
     for (let t = 0; t < T; t++) this._setColumn(t, this.first[t], this.second[t], cache);
-    this.posterior = this._posterior(warm, refitEvidence === undefined ? this.evidence : "fisher");
+    this.posterior = this._posterior(warm, refitEvidence === undefined ? evidence : "fisher");
     if (refitEvidence !== undefined) this.posterior.evidence = refitEvidence;
     if (this.posterior.fellBack) this.evidenceFallbacks += 1;
   }
 
-  // A grid refit starts an independent warm-start chain and reads only the comparison
-  // history and the options, so only the last scheduled refit affects the restored state.
-  // Earlier refits are skipped (evidenceFallbacks then counts only that refit onward).
-  // After the last refit, follow every warm start in order (lapsed fits can be multimodal).
+  // With a refit lag, each application rebuilds the posterior from zero, so the state after
+  // `comparisons` depends only on the last refit applied by then and on the refits still
+  // pending. Record the history up to the comparison before that application without
+  // updates, and schedule only those refits. startRefit(prefixLength) works as in _append.
+  // Returns how many comparisons were recorded (0 if no refit applies yet). Superseded
+  // refits are skipped, so evidenceFallbacks and refitApplications omit them.
+  _recordLagPrefix(comparisons, startRefit) {
+    if (this.T) throw new Error("the lag prefix needs a model with no comparisons yet");
+    const lag = this.options.refitLag;
+    let last = 0;
+    for (const at of REFIT_AT) if (at + lag <= comparisons.length && at > last) last = at;
+    if (!lag || !last) return 0;
+    const recordTo = last + lag - 1;
+    for (let i = 0; i < recordTo; i++) {
+      this._record(...comparisons[i]);
+      if (this.T >= last && REFIT_AT.has(this.T)) {
+        let getResult;
+        if (startRefit) {
+          getResult = startRefit(this.T);
+        } else {
+          const selection = this._selectRefit();
+          getResult = () => selection;
+        }
+        this._pendingRefits.push({ at: this.T, getResult });
+      }
+    }
+    return recordTo;
+  }
+
   restore(comparisons) {
     if (this.T) throw new Error("restore needs a model with no comparisons yet");
     validateComparisons(comparisons, this.space.n);
+    if (this.options.refitLag) {
+      const start = this._recordLagPrefix(comparisons);
+      for (let i = start; i < comparisons.length; i++) this._append(...comparisons[i]);
+      return this;
+    }
+    // With zero lag, the last refit resets the warm-start chain. Skipping
+    // earlier refits also skips their evidence fallback counts.
     const total = comparisons.length;
     let last = 0;
     for (const at of REFIT_AT) if (at <= total && at > last) last = at;

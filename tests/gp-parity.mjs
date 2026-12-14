@@ -28,7 +28,7 @@ export function spaceFromRows(rows) {
 
 // Replay one case. Returns the worst errors and every mismatch that must be exact.
 export function compareCase(space, testCase) {
-  const options = { lapse: testCase.options.lapse, evidence: testCase.options.evidence };
+  const options = testCase.options;
   const model = new GpModel(space, options);
   const errors = { mean: 0, pairVariance: 0, choiceProbability: 0, covariance: 0, evidence: 0, candidates: 0 };
   const mismatches = [];
@@ -57,22 +57,32 @@ export function compareCase(space, testCase) {
     track("choiceProbability", post.choiceProbability(pf, ps), point.choice_probability);
     track("covariance", post.covariance(sub), point.covariance.flat());
     track("evidence", [post.evidence], [point.evidence]);
-    if (point.refit) {
-      const candidates = model.lastRefit?.T === point.T ? model.lastRefit.candidates : [];
-      if (candidates.length !== point.candidates.length) {
-        mismatches.push(`${where}: ${candidates.length} candidates vs ${point.candidates.length}`);
+    const refitAt = point.T - (options.refit_lag ?? 0);
+    const scored = byT.get(refitAt);
+    if (scored?.refit) {
+      const candidates = model.lastRefit?.T === refitAt ? model.lastRefit.candidates : [];
+      if (candidates.length !== scored.candidates.length) {
+        mismatches.push(`${where}: ${candidates.length} candidates vs ${scored.candidates.length}`);
         return;
       }
       candidates.forEach((candidate, k) => {
-        const reference = point.candidates[k];
+        const reference = scored.candidates[k];
         if (!sameHyper(candidate.hyper, reference.hyper)) {
           mismatches.push(`${where}: candidate ${k} is ${JSON.stringify(candidate.hyper)}`);
         }
         if (candidate.fellBack !== reference.fell_back) mismatches.push(`${where}: candidate ${k} fallback differs`);
         if (candidate.method !== reference.method) mismatches.push(`${where}: candidate ${k} evidence method differs`);
       });
-      track("candidates", candidates.map(c => c.evidence), point.candidates.map(c => c.evidence));
+      track("candidates", candidates.map(c => c.evidence), scored.candidates.map(c => c.evidence));
     }
   });
+  if (testCase.refit_applications) {
+    const applications = model.refitApplications.map(({ refitAt, appliedAt }) => (
+      { refit_at: refitAt, applied_at: appliedAt }
+    ));
+    if (JSON.stringify(applications) !== JSON.stringify(testCase.refit_applications)) {
+      mismatches.push(`${testCase.name}: refit application counts differ`);
+    }
+  }
   return { name: testCase.name, errors, mismatches, checkpoints: testCase.checkpoints.length };
 }

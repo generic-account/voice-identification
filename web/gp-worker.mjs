@@ -5,8 +5,10 @@
 //   strategy: a pair-picking config (web/acquire.mjs parseStrategy: Python's Strategy fields,
 //   or a FINALISTS name). Its model_options seed the model options; `options` override them.
 // comparisons: { revision, comparisons } (complete history, oldest comparison first)
+//   A refit scores its prefix in a second worker. The revision advances after all
+//   its comparisons apply, waiting only at scheduled application counts if necessary.
 // query: { revision?, query, ...args }; reply reports the revision actually used
-//   mean, hyper: no arguments
+//   mean, hyper, refits: no arguments (refits returns [{ refitAt, appliedAt }, ...])
 //   pairVariance: { pairs: [[first, second], ...] }
 //   covariance: { index }, row-major result
 //   draws: { index, count, seed }, one Float64Array per draw
@@ -20,8 +22,52 @@
 // Cholesky factor once per kernel setting.
 import { PosteriorView, RootCache, choosePair, parseStrategy, randomSource } from "./acquire.mjs";
 import { PoolGeometry } from "./geometry.mjs";
+import { GpClient } from "./gp-client.mjs";
 import { GpModel, GpSpace, makeRng, validateComparisons, validateVoice } from "./gp.mjs";
 import { VARIANTS, shortlists } from "./shortlist.mjs";
+
+// 18 comparisons allow 144–270 s at the owner's 8–15 s pace. The real-pool
+// T=400 refit took 46 s here, and previous T=400 measurements reached 130 s.
+export const DEFAULT_REFIT_LAG = 18;
+
+class RefitClient extends GpClient {
+  async select(comparisons) {
+    return (await this._send("selectRefit", { comparisons })).result;
+  }
+}
+
+function createWorkerRefitter(inputs) {
+  let client;
+  let ready;
+  return {
+    async select(comparisons) {
+      if (!client || client.failure) {
+        client = new RefitClient(new Worker(new URL("./gp-refit-worker.mjs", import.meta.url), { type: "module" }));
+        ready = client.init(inputs);
+      }
+      await ready;
+      return client.select(comparisons);
+    },
+    close() { client?.close(); },
+  };
+}
+
+// Start scoring now, but only ask for the result once it is due. A failed
+// request is eligible for retry if the caller retries the comparison revision.
+function startRefit(refitter, comparisons) {
+  let result;
+  const getResult = () => {
+    if (!result) {
+      result = Promise.resolve().then(() => refitter.select(comparisons)).catch(error => {
+        result = null;
+        throw error;
+      });
+    }
+    return result;
+  };
+  getResult().catch(() => {});
+  return getResult;
+}
 
 function validateRevision(revision) {
   if (!Number.isSafeInteger(revision) || revision < 0) throw new RangeError("invalid history revision");
@@ -53,6 +99,8 @@ function queryModel(model, message, transfer, rules) {
     }
     case "hyper":
       return { ...model.hyper };
+    case "refits":
+      return model.refitApplications.map(application => ({ ...application }));
     case "pairVariance": {
       if (!Array.isArray(message.pairs)) throw new TypeError("expected a list of pairs");
       const first = [];
@@ -106,9 +154,12 @@ function queryModel(model, message, transfer, rules) {
   }
 }
 
-export function createGpMessageHandler(post) {
+export function createGpMessageHandler(post, createRefitter = createWorkerRefitter) {
   let model = null;
   let revision = null;
+  let pool = null;
+  let refitter = null;
+  let queue = Promise.resolve();
   // Pair-picking state: the strategy, the pool geometry, and caches tied to the model.
   const roots = new RootCache();
   let viewed = null;
@@ -125,7 +176,7 @@ export function createGpMessageHandler(post) {
       return view;
     },
   };
-  return message => {
+  async function handle(message) {
     const id = message?.id;
     const transfer = [];
     let result;
@@ -135,10 +186,18 @@ export function createGpMessageHandler(post) {
         const nextRevision = message.revision === undefined ? 0 : message.revision;
         validateRevision(nextRevision);
         const strategy = message.strategy === undefined ? null : parseStrategy(message.strategy);
-        const space = new GpSpace(message.pcs, message.n, message.d);
-        model = new GpModel(space, { evidence: "ep", ...strategy?.modelOptions, ...message.options });
+        const { pcs, n, d } = message;
+        const space = new GpSpace(pcs, n, d);
+        const options = { evidence: "ep", ...strategy?.modelOptions, ...message.options };
+        const defaultLag = options.lapse === "fit" || options.retryUnconverged ? 0 : DEFAULT_REFIT_LAG;
+        const { refit_lag = defaultLag, refitLag = refit_lag } = options;
+        const next = new GpModel(space, { ...options, refitLag });
+        const geometry = new PoolGeometry(pcs, space.n, space.d);
+        pool = { pcs, n, d, options: next.options };
+        refitter = createRefitter(pool);
+        model = next;
         rules.strategy = strategy;
-        rules.geometry = new PoolGeometry(message.pcs, space.n, space.d);
+        rules.geometry = geometry;
         revision = nextRevision;
         result = { comparisons: 0 };
       } else {
@@ -154,20 +213,28 @@ export function createGpMessageHandler(post) {
           });
           const sameHistory = hasPrefix && comparisons.length === model.T;
           if (message.revision === revision && !sameHistory) throw new Error("history revision already in use");
-          if (!hasPrefix) {
-            model = new GpModel(model.space, model.options).restore(comparisons);
-          } else if (!sameHistory) {
-            if (!model.T) {
-              model = new GpModel(model.space, model.options).restore(comparisons);
-            } else {
-              // Stage the append. Existing posterior columns remain readable because an
-              // append only writes unused columns and a refit allocates new storage.
-              const next = Object.assign(Object.create(GpModel.prototype), model, {
-                first: model.first.slice(), second: model.second.slice(), y: model.y.slice(),
-              });
-              for (const comparison of comparisons.slice(model.T)) next._append(...comparison);
-              model = next;
+          if (!sameHistory) {
+            // Stage the append. Shared KA columns used by the old posterior
+            // stay readable: appends use spare columns and refits allocate.
+            const next = hasPrefix ? Object.assign(Object.create(GpModel.prototype), model, {
+              first: model.first.slice(), second: model.second.slice(), y: model.y.slice(),
+              _pendingRefits: model._pendingRefits.slice(), refitApplications: model.refitApplications.slice(),
+            }) : new GpModel(model.space, model.options);
+            const nextRefitter = hasPrefix ? refitter : createRefitter(pool);
+            try {
+              // A fresh history skips refits that a later lagged application supersedes.
+              if (!next.T) next._recordLagPrefix(comparisons, at => startRefit(nextRefitter, comparisons.slice(0, at)));
+              for (let i = next.T; i < comparisons.length; i++) {
+                const wait = next._append(...comparisons[i], () => startRefit(nextRefitter, comparisons.slice(0, i + 1)));
+                if (wait) await wait;
+              }
+            } catch (error) {
+              if (!hasPrefix) nextRefitter.close();
+              throw error;
             }
+            if (!hasPrefix) refitter.close();
+            refitter = nextRefitter;
+            model = next;
           }
           revision = message.revision;
           result = { comparisons: model.T };
@@ -186,6 +253,12 @@ export function createGpMessageHandler(post) {
       return;
     }
     post({ id, revision, result }, transfer);
+  }
+  // Keep revisions and queries in request order even if a revision has to
+  // await a result at its application count.
+  return message => {
+    queue = queue.then(() => handle(message));
+    return queue;
   };
 }
 

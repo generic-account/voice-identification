@@ -9,7 +9,7 @@ from scipy.optimize import brentq
 from scipy.special import log_ndtr, ndtr
 
 from bench.model import (
-    LAPSES, MODEL_LAPSE, NUGGETS, SCALES, Kernels, MixturePosterior, Model, _fit_mode,
+    LAPSES, MODEL_LAPSE, NUGGETS, SCALES, Kernels, MixturePosterior, Model, Posterior, _fit_mode,
     _Data, _ObservedFactor, _evidence_at_mode, laplace, likelihood_terms, matern52,
 )
 from bench.tests import reference_model
@@ -49,6 +49,59 @@ class PreferenceModelTests(unittest.TestCase):
                 np.testing.assert_array_equal(pilot.posterior.v, model.posterior.v)
                 self.assertEqual(pilot.posterior.evidence, model.posterior.evidence)
                 self.assertEqual({**pilot.hyper, "lapse": MODEL_LAPSE}, model.hyper)
+
+    def test_refit_lag_applies_prefix_winners_in_order_with_a_cold_posterior(self):
+        votes = comparisons(self.pcs, 16)
+        options = dict(evidence="ep", lapse=0.04)
+        for lag in (2, 3):
+            with self.subTest(lag=lag), patch.object(Model, "REFIT_AT", set()):
+                winners = {}
+                for at in (4, 6, 8):
+                    prefix = Model(self.kernels, "gp", **options)
+                    for vote in votes[:at]:
+                        prefix.add(*vote)
+                    prefix.refit(*prefix.arrays())
+                    winners[at + lag] = prefix.hyper
+                ref = Model(self.kernels, "gp", **options)
+                model = Model(self.kernels, "gp", refit_lag=lag, **options)
+                with patch.object(model, "REFIT_AT", {4, 6, 8}):
+                    for count, vote in enumerate(votes, 1):
+                        model.add(*vote)
+                        ref.add(*vote)
+                        if count in winners:
+                            hyper = winners[count]
+                            ref._set_members([hyper], *ref.arrays(), evidence="fisher")
+                        self.assertEqual(model.hyper, ref.hyper)
+                        np.testing.assert_array_equal(model.posterior.a, ref.posterior.a)
+                        np.testing.assert_array_equal(model.posterior.mean, ref.posterior.mean)
+                        self.assertEqual(model.posterior.evidence, ref.posterior.evidence)
+                self.assertEqual(model.refit_applications, [
+                    dict(refit_at=at, applied_at=at + lag) for at in (4, 6, 8)
+                ])
+
+    def test_refit_lag_preserves_pilot_grid_when_evidence_is_unspecified(self):
+        votes = comparisons(self.pcs, 13)
+        model = Model(self.kernels, "gp", refit_lag=3)
+        prefix = Model(self.kernels, "gp", refit_lag=0)
+        for count, vote in enumerate(votes, 1):
+            model.add(*vote)
+            if count <= 10:
+                prefix.add(*vote)
+            if count < 13:
+                self.assertEqual(model.hyper, {**self.kernels.default("gp"), "lapse": MODEL_LAPSE})
+        self.assertEqual(model.hyper, prefix.hyper)
+        self.assertEqual(prefix.refit_applications, [dict(refit_at=10, applied_at=10)])
+        self.assertEqual(model.refit_applications, [dict(refit_at=10, applied_at=13)])
+        cold = Posterior(model.K, model.KA, *model.arrays())
+        np.testing.assert_array_equal(model.posterior.a, cold.a)
+
+    def test_refit_lag_validation(self):
+        for lag in (-1, True, 1.0, 2.5, "3", None):
+            with self.subTest(lag=lag), self.assertRaisesRegex(ValueError, "nonnegative integer"):
+                Model(self.kernels, "gp", refit_lag=lag)
+        for options in [dict(average="bma"), dict(ard=True), dict(learn_mix=True), dict(lapse="fit")]:
+            with self.subTest(**options), self.assertRaisesRegex(ValueError, "fixed lapse"):
+                Model(self.kernels, "gp", refit_lag=3, **options)
 
     def assert_valid_posterior(self, model):
         p = model.posterior

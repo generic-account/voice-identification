@@ -266,7 +266,8 @@ def session(job):
             "fatigue": float(listener.fatigue), "seconds": seconds, "ceiling_raw": ceiling_raw,
             "ceiling_seconds": ceiling_seconds,
             "ceiling": None if legacy_pilot else ceiling_pc,
-            "hyper": model.hyper, "evidence_fallbacks": getattr(model, "evidence_fallbacks", 0)}
+            "hyper": model.hyper, "evidence_fallbacks": getattr(model, "evidence_fallbacks", 0),
+            "refit_applications": model.refit_applications}
     if legacy_pilot and compute_ceilings:
         # Preserve the archive's random-only ceiling column for built-in pilot strategies.
         base["ceiling_pcs"] = ceiling_pc

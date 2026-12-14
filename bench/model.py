@@ -34,6 +34,8 @@ bench/tests/test_model.py). Each option is independent:
 - inputs=         "pc10" (default), "raw", "pc10+raw", "rawpca<k>" (gp only).
                   "pc10+raw" uses equal block weights unless learn_mix is on.
 - additive=True   adds a first-order additive Matern component (gp only).
+- refit_lag=0    apply each grid winner at its refit count plus this many comparisons
+                  (fixed lapse and discrete argmax only). See Model.add.
 
 Tuning knobs (keyword only): bma_max, bma_min, ard_prior_sd, mix_prior_sd,
 scale_prior_sd, fit_iterations, lapses.
@@ -66,7 +68,7 @@ Additive kernels cache a variance-weighted sum of the axis kernels per length.
 import re
 import warnings
 from itertools import product
-from numbers import Real
+from numbers import Integral, Real
 
 import numpy as np
 from scipy import sparse
@@ -709,7 +711,7 @@ class Model:
     def __init__(self, kernels, family, *, ard=False, learn_mix=False, lapse=_DEFAULT_LAPSE,
                  average="argmax", inputs="pc10", additive=False, bma_max=4, bma_min=0.01,
                  ard_prior_sd=1.0, mix_prior_sd=1.0, scale_prior_sd=1.0, fit_iterations=12,
-                 lapses=LAPSES, evidence=None):
+                 lapses=LAPSES, evidence=None, refit_lag=0):
         self.kernels, self.family = kernels, family
         self.first, self.second, self.y = [], [], []
         default_lapse = lapse is _DEFAULT_LAPSE
@@ -726,11 +728,18 @@ class Model:
             raise ValueError(f"evidence must be 'hessian', 'fisher' or 'ep', got {evidence!r}")
         if family != "gp" and (ard or learn_mix or additive or inputs != "pc10"):
             raise ValueError("ard, learn_mix, additive and inputs apply to the gp family only")
+        if isinstance(refit_lag, bool) or not isinstance(refit_lag, Integral) or refit_lag < 0:
+            raise ValueError("refit_lag must be a nonnegative integer")
+        if refit_lag and (average != "argmax" or ard or learn_mix or lapse == "fit"):
+            raise ValueError("refit_lag requires discrete argmax with a fixed lapse")
+        self.refit_lag = int(refit_lag)
+        self.refit_applications = []
+        self._pending_refits = []
         self.options = dict(ard=bool(ard), learn_mix=bool(learn_mix), lapse=lapse, average=average,
                             inputs=inputs, additive=bool(additive), bma_max=int(bma_max),
                             bma_min=float(bma_min), ard_prior_sd=float(ard_prior_sd),
                             mix_prior_sd=float(mix_prior_sd), scale_prior_sd=float(scale_prior_sd),
-                            fit_iterations=int(fit_iterations), lapses=tuple(lapses))
+                            fit_iterations=int(fit_iterations), lapses=tuple(lapses), refit_lag=self.refit_lag)
         if not all(np.isfinite(sd) and sd > 0 for sd in (ard_prior_sd, mix_prior_sd, scale_prior_sd)):
             raise ValueError("prior standard deviations must be finite and positive")
         if self.options["fit_iterations"] < 1 or self.options["bma_max"] < 1 or not 0 <= bma_min < 1:
@@ -785,7 +794,32 @@ class Model:
         self.second.append(second)
         self.y.append(1.0 if chose_first else -1.0)
         f, s, y = self.arrays()
-        refit = len(y) in self.REFIT_AT
+        count = len(y)
+        refit = count in self.REFIT_AT
+        if self.refit_lag:
+            # Keep every winner in order, including when an older result is due
+            # on the same vote as a new search. Scoring uses only the prefix.
+            if refit:
+                fallbacks = self.evidence_fallbacks
+                if self.legacy:
+                    hyper = self._select_pilot_hyper(f, s, y)
+                else:
+                    hyper = self._refit_options(f, s, y, select_only=True)
+                self._pending_refits.append((count, hyper, self.evidence_fallbacks - fallbacks))
+                self.evidence_fallbacks = fallbacks
+            if self._pending_refits and count == self._pending_refits[0][0] + self.refit_lag:
+                at, hyper, fallbacks = self._pending_refits.pop(0)
+                self.evidence_fallbacks += fallbacks
+                # Cold fit on all comparisons. A prefix's EP score is not
+                # evidence for the enlarged data, so use Fisher for this fit.
+                if self.legacy:
+                    self.set_hyper(hyper)
+                    self.posterior = Posterior(self.K, self.KA, f, s, y)
+                else:
+                    self._set_members([hyper], f, s, y, evidence="fisher")
+                self._record_refit(at, count)
+                return
+            refit = False
         if not self.legacy:
             self._add_options(first, second, f, s, y, refit)
             return
@@ -798,7 +832,19 @@ class Model:
     def refit(self, f, s, y):
         if not self.legacy:
             self._refit_options(f, s, y)
-            return
+        else:
+            hyper = self._select_pilot_hyper(f, s, y)
+            if hyper != self.hyper:
+                self.set_hyper(hyper)
+            else:
+                self.KA = self.K[:, f] - self.K[:, s]
+            self.posterior = Posterior(self.K, self.KA, f, s, y)
+        self._record_refit(len(y), len(y))
+
+    def _record_refit(self, at, count):
+        self.refit_applications.append(dict(refit_at=at, applied_at=count))
+
+    def _select_pilot_hyper(self, f, s, y):
         compared = np.unique(np.concatenate([f, s]))
         position = np.searchsorted(compared, np.arange(self.kernels.n))
         best = None
@@ -810,11 +856,7 @@ class Model:
                 evidence = laplace(scale ** 2 * unit_Kg, y, evidence="fisher")[4]
                 if best is None or evidence > best[0]:
                     best = (evidence, dict(scale=scale, **shape))
-        if {**best[1], "lapse": MODEL_LAPSE} != self.hyper:
-            self.set_hyper(best[1])
-        else:
-            self.KA = self.K[:, f] - self.K[:, s]
-        self.posterior = Posterior(self.K, self.KA, f, s, y)
+        return {**best[1], "lapse": MODEL_LAPSE}
 
     # ---- optional features ------------------------------------------------------
 
@@ -921,7 +963,9 @@ class Model:
     def _laplace_evidence(self):
         return "hessian" if self.evidence == "ep" else self.evidence
 
-    def _set_members(self, hypers, f, s, y, modes=None, priors=None, refit_scores=None):
+    def _set_members(self, hypers, f, s, y, modes=None, priors=None, refit_scores=None, *, evidence=None):
+        if evidence is None:
+            evidence = self._laplace_evidence() if refit_scores is None else "fisher"
         previous = {_key(m.hyper): m for m in self.members}
         members = []
         for hyper in hypers:
@@ -932,7 +976,7 @@ class Model:
             warm = None if modes is None else modes[key]
             member.posterior = Posterior(member.K, member.KA, f, s, y,
                                          warm=warm, lapse=member.lapse, fast=True,
-                                         evidence=self._laplace_evidence() if refit_scores is None else "fisher",
+                                         evidence=evidence,
                                          on_fallback=self._count_evidence_fallback)
             if refit_scores is not None:
                 member.posterior.evidence = refit_scores[key]
@@ -974,7 +1018,7 @@ class Model:
             evidence -= FALLBACK_PENALTY
         return evidence
 
-    def _refit_options(self, f, s, y):
+    def _refit_options(self, f, s, y, *, select_only=False):
         data = _Data(f, s, y)
         evaluated, modes, priors = {}, {}, {}
         warm, warm_scale = None, 1.0
@@ -1052,6 +1096,8 @@ class Model:
         else:
             selected = ranked[:1]
         chosen = [evaluated[key][1] for key in (selected or ranked[:1])]
+        if select_only:
+            return chosen[0]
         self._lapse_now = chosen[0]["lapse"]
         scores = {key: evaluated[key][0] for key in evaluated} if self.evidence == "ep" else None
         self._set_members(chosen, f, s, y, modes, priors, scores)

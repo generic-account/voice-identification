@@ -10,6 +10,8 @@ Real pool (never commit the output; keep it in a scratch folder):
         --voices data/explorer/voices.json --out "$TMPDIR/gp-parity-real.json"
     node scripts/check_gp_parity.mjs data/explorer/voices.json "$TMPDIR/gp-parity-real.json"
 
+Use --refit-lag K with --voices to export just the lagged EP case, at every comparison.
+
 Each model case holds a seeded comparison sequence and, at checkpoints (refits included), the
 chosen hyperparameters, the evidence of every refit grid candidate in evaluation order, the
 posterior mean, pair variances and choice probabilities for fixed pairs, a covariance block,
@@ -136,6 +138,7 @@ def run_case(name, pcs, options, comparisons, checkpoints, pair_seed):
     sub = np.array([v for v in COVARIANCE_VOICES if v < len(pcs)])
     out = []
     negative_seen = 0
+    lag = model.refit_lag
     for T, comparison in enumerate(comparisons, 1):
         refit = T in gp.Model.REFIT_AT
         candidates = grid(kernels, model) if refit else []
@@ -147,8 +150,9 @@ def run_case(name, pcs, options, comparisons, checkpoints, pair_seed):
         scored = [dict(hyper=hyper, **score) for hyper, score in zip(candidates, recorder.scores)]
         if refit:
             best = max(scored, key=lambda item: item["evidence"])  # first maximum, as the stable sort
-            if best["hyper"] != model.hyper:
-                raise RuntimeError(f"{name} T={T}: grid order does not reproduce {model.hyper}")
+            selected = model._pending_refits[-1][1] if lag else model.hyper
+            if best["hyper"] != selected:
+                raise RuntimeError(f"{name} T={T}: grid order does not reproduce {selected}")
         if T not in checkpoints:
             continue
         post = model.posterior
@@ -162,8 +166,16 @@ def run_case(name, pcs, options, comparisons, checkpoints, pair_seed):
             pair_variance=variance.tolist(), choice_probability=probability.tolist(),
             covariance=covariance.tolist(), candidates=scored,
         ))
-    return dict(name=name, options=options, comparisons=comparisons, pairs=[pf.tolist(), ps.tolist()],
+    case = dict(name=name, options=options, comparisons=comparisons, pairs=[pf.tolist(), ps.tolist()],
                 covariance_voices=sub.tolist(), checkpoints=out, negative_curvature_fits=negative_seen)
+    if lag:
+        case["refit_applications"] = model.refit_applications
+    return case
+
+
+def lagged_case(name, pcs, lag, count, seed, pair_seed):
+    return run_case(f"{name}-ep-lag-{lag}", pcs, dict(lapse=0.04, evidence="ep", refit_lag=lag),
+                    make_comparisons(pcs, count, seed), range(1, count + 1), pair_seed)
 
 
 def special_functions():
@@ -259,6 +271,7 @@ def synthetic():
                  make_comparisons(pcs, 64, seed=7), CHECKPOINTS, pair_seed=107),
         run_case("repeated-pair-lapse-0.04-ep", pcs, ep_options,
                  [[0, 1, i % 7 != 6] for i in range(31)], (9, 10, 20, 30, 31), pair_seed=108),
+        *[lagged_case("small", pcs, lag, 29, seed=7, pair_seed=111) for lag in (3, 8)],
     ]
     if cases[2]["negative_curvature_fits"] == 0:
         raise RuntimeError("the negative-curvature case produced no signed factorization; change its seed")
@@ -273,13 +286,14 @@ def synthetic():
                      make_comparisons(shaped, 100, seed=4), (10, 30, 45, 55, 80, 100), pair_seed=104),
             run_case("shaped-857-lapse-0.04-ep", shaped, ep_options,
                      make_comparisons(shaped, 100, seed=9), (10, 30, 45, 55, 80, 100), pair_seed=109),
+            *[lagged_case("shaped-857", shaped, lag, 29, seed=9, pair_seed=112) for lag in (3, 8)],
         ]))
 
 
-def real(voices, out):
+def real(voices, out, lag=None):
     pool = load_pool(voices)
     pcs = pool.pcs
-    cases = [
+    cases = [lagged_case("real", pcs, lag, 200, seed=5, pair_seed=110)] if lag else [
         run_case("real-lapse-0.04-fisher", pcs, dict(lapse=0.04, evidence="fisher"),
                  make_comparisons(pcs, 200, seed=5), REAL_CHECKPOINTS, pair_seed=105),
         run_case("real-lapse-fit-hessian", pcs, dict(lapse="fit", evidence="hessian"),
@@ -294,11 +308,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--voices", help="real voices.json: write a real-pool reference to --out")
     parser.add_argument("--out", help="output path for --voices (outside the repo; never commit it)")
+    parser.add_argument("--refit-lag", type=int, help="export only a lagged real-pool EP case")
     args = parser.parse_args()
+    if args.refit_lag is not None and (not args.voices or args.refit_lag < 1):
+        parser.error("--refit-lag needs --voices and a positive integer")
     if args.voices:
         if not args.out:
             parser.error("--voices needs --out")
-        real(args.voices, args.out)
+        real(args.voices, args.out, args.refit_lag)
     else:
         synthetic()
 

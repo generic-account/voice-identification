@@ -143,3 +143,29 @@ with a fixed lapse. The best combinations are:
 ### Tuning round 4 (tune reps 32–33, multi 32–39)
 The top three rules each run on EP with: lapse 0.1, ARD, learn_mix, BMA, PC+raw inputs, and
 additive kernels. This round is queued on Colab.
+
+### Delayed refit application
+
+Set `model_options.refit_lag` in a benchmark strategy config. The benchmark defaults to zero
+and reports `refit_applications` with the source and application counts. The browser worker
+accepts the same setting or `options.refitLag` at initialization and defaults to 18 for the
+chosen EP model. Counts include only comparisons that feed the model.
+
+A refit scores the comparison prefix at its scheduled count R. The model applies it at R plus
+the lag, even if a later refit has already started. Every result applies in order. With a positive
+lag the posterior starts from zero on application and fits every comparison available at that
+count. Its reported evidence is Fisher evidence on those comparisons. A separate browser worker scores the grid, so
+pair queries and appends continue until an application count is reached. If the result is late,
+that revision and its queued queries wait. Restoring a history reproduces its pending results
+and application counts, so restoring past an application count may also wait. Because each
+lagged application rebuilds the posterior from zero, a restore scores only the last refit applied
+by then and the refits still pending. Earlier refits are skipped, and their diagnostics are left
+out of `refitApplications` and `evidenceFallbacks`. With the real pool and simulated votes
+(`scripts/time_restore.mjs`), the posterior is identical to a vote-by-vote replay. At 405 votes
+the restore waits only for the 350-comparison refit, about 30 s; the 400 refit runs in the
+background. Without the skip it would replay every refit.
+
+On the 857-voice pool with simulated comparisons, Node timed fixed-lapse EP refits at 0.172 s
+(50 comparisons), 0.775 s (100), 5.567 s (200) and 45.521 s (400). A lag of 18 allows 144–270 s
+at the owner's 8–15 s per vote and covers the earlier reported upper end of about 130 s at
+400 comparisons. Lagged search quality is still to be measured on the benchmark scorecard.

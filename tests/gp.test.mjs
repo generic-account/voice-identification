@@ -220,6 +220,21 @@ test("restore reproduces a one-by-one replay", () => {
   }
 });
 
+test("a lagged restore skips superseded refits but matches the replay", () => {
+  for (const refitLag of [3, 8, 18]) {
+    const options = { evidence: "ep", refitLag };
+    for (const count of [12, 27, 38, 47, 58, 66]) {
+      const { space, model, comparisons } = syntheticModel(options, count);
+      const restored = new GpModel(space, options).restore(comparisons);
+      const label = `lag ${refitLag}, ${count} comparisons`;
+      assert.deepEqual(restored.hyper, model.hyper, label);
+      assert.deepEqual(restored.posterior.mean, model.posterior.mean, label);
+      assert.deepEqual(restored._pendingRefits.map(p => p.at), model._pendingRefits.map(p => p.at), label);
+      assert.deepEqual(restored.refitApplications, model.refitApplications.slice(-restored.refitApplications.length || model.refitApplications.length), label);
+    }
+  }
+});
+
 test("restore follows the replay warm starts on the five-voice review example", () => {
   const space = new GpSpace([[2.6, 0.5], [-0.7, -0.1], [-0.1, -0.8], [0.3, -1.4], [-0.4, 1]]);
   const options = { lapse: 0.04, evidence: "fisher" };

@@ -38,6 +38,8 @@ export class GpClient {
     return this._send("init", { ...inputs, revision });
   }
 
+  // Resolves once the revision is queryable. At a refit's application count,
+  // this can wait for the background search to finish.
   comparisons(comparisons, revision) {
     return this._send("comparisons", { comparisons, revision });
   }
@@ -60,6 +62,10 @@ export class GpClient {
 
   hyper(revision) {
     return this._send("query", { query: "hyper", revision });
+  }
+
+  refits(revision) {
+    return this._send("query", { query: "refits", revision });
   }
 
   // The strategy's next pair: { pair, rule, via }. history: presented pairs (default: the
