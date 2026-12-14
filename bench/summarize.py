@@ -9,6 +9,7 @@ from statistics import mean
 
 import numpy as np
 
+from .listeners import HELDOUT_FAMILIES
 from .results import SEED_SETS, config_key, listener_key, read_rows, resume_key, session_budget
 
 BOOTSTRAPS = 2000
@@ -71,7 +72,7 @@ def family_average(rows, metric):
     return average(per_family(rows, metric).values())
 
 
-def score(rows):
+def score(rows, *, include_composite=True):
     family_scores = per_family(rows, lambda row: row["accuracy"])
     accuracy = average(family_scores.values())
     worst = min(family_scores, key=family_scores.get, default=None)
@@ -87,7 +88,7 @@ def score(rows):
         shortlists[name] = {
             "mode_coverage": coverage,
             "shortlist_regret": regret,
-            "composite": mean(terms) if all(value is not None for value in terms) else None,
+            "composite": mean(terms) if include_composite and all(value is not None for value in terms) else None,
         }
     return {"accuracy": accuracy, "worst_family": worst, "worst_family_accuracy": worst_score,
             "honesty": honesty, "per_family": family_scores, "shortlists": shortlists}
@@ -179,6 +180,18 @@ def check_sessions(rows, seed_set):
     return budgets.pop()
 
 
+def checkpoint_scores(visible, baseline, reference, *, include_composite):
+    checkpoints = {}
+    for trial, checkpoint in sorted(group_by(visible, lambda row: row["trial"]).items()):
+        by_strategy = sorted(group_by(checkpoint, lambda row: row["strategy"]).items())
+        checkpoints[trial] = {
+            "strategies": {name: score(items, include_composite=include_composite) for name, items in by_strategy},
+            "paired_differences": {name: diffs for name, items in by_strategy
+                                   if name != reference and (diffs := paired_differences(items, baseline[trial]))},
+        }
+    return checkpoints
+
+
 def summarize(rows, strategies=None, reference="random", *, budget=None):
     unique = {resume_key(row): row for row in rows if budget is None or session_budget(row) == budget}
     groups = group_by(unique.values(), lambda row: row.get("seed_set", "pilot"))
@@ -191,14 +204,8 @@ def summarize(rows, strategies=None, reference="random", *, budget=None):
         visible = [row for row in group if strategies is None or row["strategy"] in strategies]
         display[seed_set] = visible
         baseline = group_by((row for row in group if row["strategy"] == reference), lambda row: row["trial"])
-        checkpoints = {}
-        for trial, checkpoint in sorted(group_by(visible, lambda row: row["trial"]).items()):
-            by_strategy = group_by(checkpoint, lambda row: row["strategy"])
-            checkpoints[trial] = {
-                "strategies": {name: score(items) for name, items in sorted(by_strategy.items())},
-                "paired_differences": {name: diffs for name, items in sorted(by_strategy.items())
-                                       if name != reference and (diffs := paired_differences(items, baseline[trial]))},
-            }
+        families = group_by(visible, lambda row: row["family"] in HELDOUT_FAMILIES)
+        checkpoints = checkpoint_scores(families[False], baseline, reference, include_composite=True)
 
         composite = {}
         if all(trial in checkpoints for trial in TUNING_TRIALS):
@@ -214,6 +221,10 @@ def summarize(rows, strategies=None, reference="random", *, budget=None):
                     composite[name] = scores
         report[seed_set] = {"budget": group_budget, "reference": reference,
                             "checkpoints": checkpoints, "tuning_composite": composite}
+        if families[True]:
+            report[seed_set]["heldout"] = {
+                "checkpoints": checkpoint_scores(families[True], baseline, reference, include_composite=False),
+            }
     return report, display
 
 
@@ -243,89 +254,97 @@ def agreement(snr):
 
 def print_report(report, display):
     for seed_set, card in report.items():
-        rows = display[seed_set]
-        checkpoints = card["checkpoints"]
-        trials = list(checkpoints)
         print(f"\n# Benchmark summary for {seed_set} seeds\n")
-        sessions = {(*listener_key(row), row["strategy"]) for row in rows}
-        print(f"{len(sessions)} sessions across {len({listener_key(row) for row in rows})} listeners "
-              f"with a budget of {card['budget']} comparisons.")
-        by_strategy = group_by(rows, lambda row: row["strategy"])
-        names = sorted(by_strategy)
+        families = group_by(display[seed_set], lambda row: row["family"] in HELDOUT_FAMILIES)
+        if families[False]:
+            print_scorecard(families[False], card, card["checkpoints"], include_composite=True)
+        if families[True]:
+            print("\n## Held-out wild tastes\n")
+            print_scorecard(families[True], card, card["heldout"]["checkpoints"], include_composite=False)
 
-        def history(title, metric, keep=lambda row: True):
-            by_cell = group_by((row for row in rows if keep(row)), lambda row: (row["strategy"], row["trial"]))
-            if any(finite(metric(row)) for group in by_cell.values() for row in group):
-                section(title, "Strategy", trials,
-                        [[name, *(family_average(by_cell[name, trial], metric) for trial in trials)]
-                         for name in names])
 
-        section("Ranking accuracy as a share of the PCA ceiling", "Strategy", trials,
-                [[name, *(checkpoints[trial]["strategies"].get(name, {}).get("accuracy") for trial in trials)]
-                 for name in names])
-        real = lambda row: row["family"] != "null"
-        history("Top-20 recall", lambda row: row.get("top20_recall"), real)
-        history("Shortlist regret for the original diverse top 10", lambda row: row.get("shortlist_regret"), real)
-        history("Excess log-loss on held-out pairs (bits)", lambda row: row.get("excess_logloss"))
-        history("Liked areas found with the original diverse top 10", lambda row: row.get("mode_coverage"))
-        history("Liked areas found with the plain top 10",
-                lambda row: row["shortlists"].get("plain", {}).get("mode_coverage"))
-        history("Invented confidence on no-preference listeners", lambda row: row.get("overconfidence"),
-                lambda row: row["family"] == "null")
+def print_scorecard(rows, card, checkpoints, *, include_composite):
+    trials = list(checkpoints)
+    sessions = {(*listener_key(row), row["strategy"]) for row in rows}
+    print(f"{len(sessions)} sessions across {len({listener_key(row) for row in rows})} listeners "
+          f"with a budget of {card['budget']} comparisons.")
+    by_strategy = group_by(rows, lambda row: row["strategy"])
+    names = sorted(by_strategy)
 
-        final = [row for row in rows if row["trial"] == trials[-1] and real(row)]
-        snr_by_cell = group_by(final, lambda row: (row["strategy"], listener_key(row)[2]))
-        snrs = sorted({listener_key(row)[2] for row in final})
-        if snrs:
-            section(f"Accuracy by random-pair consistency at {trials[-1]} comparisons", "Strategy",
-                    list(map(agreement, snrs)),
-                    [[name, *(family_average(snr_by_cell[name, snr], lambda row: row["accuracy"]) for snr in snrs)]
+    def history(title, metric, keep=lambda row: True):
+        by_cell = group_by((row for row in rows if keep(row)), lambda row: (row["strategy"], row["trial"]))
+        if any(finite(metric(row)) for group in by_cell.values() for row in group):
+            section(title, "Strategy", trials,
+                    [[name, *(family_average(by_cell[name, trial], metric) for trial in trials)]
                      for name in names])
 
-        listeners = {}
-        for row in rows:
-            listeners.setdefault(listener_key(row), row)
-        ceilings = []
-        for family, group in sorted(group_by(listeners.values(), lambda row: row["family"]).items()):
-            values = [row["ceiling_pc"] for row in group if finite(row["ceiling_pc"])]
-            if values:
-                ceilings.append([family, mean(values), min(values), max(values),
-                                 average(row.get("ceiling_raw") for row in group)])
-        if ceilings:
-            section("Ceiling by family", "Family", ["PCA mean", "PCA min", "PCA max", "All inputs mean"], ceilings)
-        timings = []
-        for name, group in sorted(by_strategy.items()):
-            sessions = {listener_key(row): row for row in group}.values()
-            timings.append([name, family_average(sessions, lambda row: row.get("seconds")),
-                            family_average(sessions, lambda row: row.get("ceiling_seconds"))])
-        section("Seconds per session", "Strategy", ["Comparison loop mean", "Ceiling calculation mean"], timings)
+    section("Ranking accuracy as a share of the PCA ceiling", "Strategy", trials,
+            [[name, *(checkpoints[trial]["strategies"].get(name, {}).get("accuracy") for trial in trials)]
+             for name in names])
+    real = lambda row: row["family"] != "null"
+    history("Top-20 recall", lambda row: row.get("top20_recall"), real)
+    history("Shortlist regret for the original diverse top 10", lambda row: row.get("shortlist_regret"), real)
+    history("Excess log-loss on held-out pairs (bits)", lambda row: row.get("excess_logloss"))
+    history("Liked areas found with the original diverse top 10", lambda row: row.get("mode_coverage"))
+    history("Liked areas found with the plain top 10",
+            lambda row: row["shortlists"].get("plain", {}).get("mode_coverage"))
+    history("Invented confidence on no-preference listeners", lambda row: row.get("overconfidence"),
+            lambda row: row["family"] == "null")
 
-        for trial, checkpoint in checkpoints.items():
-            scores = checkpoint["strategies"]
-            section(f"Scorecard at {trial} comparisons", "Strategy",
-                    ["Accuracy", "Worst family", "Worst family accuracy", "Honesty"],
-                    [[name, data["accuracy"], data["worst_family"], data["worst_family_accuracy"], data["honesty"]]
+    final = [row for row in rows if row["trial"] == trials[-1] and real(row)]
+    snr_by_cell = group_by(final, lambda row: (row["strategy"], listener_key(row)[2]))
+    snrs = sorted({listener_key(row)[2] for row in final})
+    if snrs:
+        section(f"Accuracy by random-pair consistency at {trials[-1]} comparisons", "Strategy",
+                list(map(agreement, snrs)),
+                [[name, *(family_average(snr_by_cell[name, snr], lambda row: row["accuracy"]) for snr in snrs)]
+                 for name in names])
+
+    listeners = {}
+    for row in rows:
+        listeners.setdefault(listener_key(row), row)
+    ceilings = []
+    for family, group in sorted(group_by(listeners.values(), lambda row: row["family"]).items()):
+        values = [row["ceiling_pc"] for row in group if finite(row["ceiling_pc"])]
+        if values:
+            ceilings.append([family, mean(values), min(values), max(values),
+                             average(row.get("ceiling_raw") for row in group)])
+    if ceilings:
+        section("Ceiling by family", "Family", ["PCA mean", "PCA min", "PCA max", "All inputs mean"], ceilings)
+    timings = []
+    for name, group in sorted(by_strategy.items()):
+        sessions = {listener_key(row): row for row in group}.values()
+        timings.append([name, family_average(sessions, lambda row: row.get("seconds")),
+                        family_average(sessions, lambda row: row.get("ceiling_seconds"))])
+    section("Seconds per session", "Strategy", ["Comparison loop mean", "Ceiling calculation mean"], timings)
+
+    for trial, checkpoint in checkpoints.items():
+        scores = checkpoint["strategies"]
+        section(f"Scorecard at {trial} comparisons", "Strategy",
+                ["Accuracy", "Worst family", "Worst family accuracy", "Honesty"],
+                [[name, data["accuracy"], data["worst_family"], data["worst_family_accuracy"], data["honesty"]]
+                 for name, data in scores.items()])
+        section("Shortlist scorecard", "Strategy",
+                ["Variant", "Liked areas found", "Regret"] + (["Composite"] if include_composite else []),
+                [[name, variant, values["mode_coverage"], values["shortlist_regret"],
+                  *([values["composite"]] if include_composite else [])]
+                 for name, data in scores.items() for variant, values in data["shortlists"].items()])
+        families = sorted({family for data in scores.values() for family in data["per_family"]})
+        if families:
+            section("Accuracy by family", "Strategy", [*families, "Worst family accuracy"],
+                    [[name, *(data["per_family"].get(family) for family in families), data["worst_family_accuracy"]]
                      for name, data in scores.items()])
-            section("Shortlist scorecard", "Strategy",
-                    ["Variant", "Liked areas found", "Regret", "Composite"],
-                    [[name, variant, values["mode_coverage"], values["shortlist_regret"], values["composite"]]
-                     for name, data in scores.items() for variant, values in data["shortlists"].items()])
-            families = sorted({family for data in scores.values() for family in data["per_family"]})
-            if families:
-                section("Accuracy by family", "Strategy", [*families, "Worst family accuracy"],
-                        [[name, *(data["per_family"].get(family) for family in families), data["worst_family_accuracy"]]
-                         for name, data in scores.items()])
-            pairs = checkpoint["paired_differences"]
-            if pairs:
-                section(f"Paired differences against {card['reference']} (95% bootstrap intervals)", "Strategy",
-                        ["Metric", "Difference", "Lower", "Upper", "Listeners"],
-                        [[name, metric, delta["difference"], delta["low"], delta["high"], delta["n"]]
-                         for name, data in pairs.items() for metric, delta in data.items()])
+        pairs = checkpoint["paired_differences"]
+        if pairs:
+            section(f"Paired differences against {card['reference']} (95% bootstrap intervals)", "Strategy",
+                    ["Metric", "Difference", "Lower", "Upper", "Listeners"],
+                    [[name, metric, delta["difference"], delta["low"], delta["high"], delta["n"]]
+                     for name, data in pairs.items() for metric, delta in data.items()])
 
-        if card["tuning_composite"]:
-            section("Tuning composite averaged over 100 and 200 comparisons", "Strategy", ["Variant", "Composite"],
-                    [[name, variant, value] for name, scores in sorted(card["tuning_composite"].items())
-                     for variant, value in scores.items()])
+    if include_composite and card["tuning_composite"]:
+        section("Tuning composite averaged over 100 and 200 comparisons", "Strategy", ["Variant", "Composite"],
+                [[name, variant, value] for name, scores in sorted(card["tuning_composite"].items())
+                 for variant, value in scores.items()])
 
 
 def main(argv=None):

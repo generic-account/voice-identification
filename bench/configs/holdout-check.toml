@@ -1,0 +1,10 @@
+# Confirmation grid. Each task runs 16 paired listeners (32 sessions),
+# with the same six replicates per family and SNR across the full grid.
+tasks = [
+  { args = "--config bench/configs/round2-rawmix-lag.json --strategies mix-bald50-modes50-w40+ep-rawmix-lag18 random --seed-set holdout --reps 2 --first-rep 0 --budget 400 --snr 0 1 2 3 --families wild-gp wild-net" },
+  { args = "--config bench/configs/round2-rawmix-lag.json --strategies mix-bald50-modes50-w40+ep-rawmix-lag18 random --seed-set holdout --reps 2 --first-rep 2 --budget 400 --snr 0 1 2 3 --families wild-gp wild-net" },
+  { args = "--config bench/configs/round2-rawmix-lag.json --strategies mix-bald50-modes50-w40+ep-rawmix-lag18 random --seed-set holdout --reps 2 --first-rep 4 --budget 400 --snr 0 1 2 3 --families wild-gp wild-net" },
+  { args = "--config bench/configs/round2-rawmix-lag.json --strategies mix-bald50-modes50-w40+ep-rawmix-lag18 random --seed-set holdout --reps 2 --first-rep 0 --budget 400 --snr 0 1 2 3 --families wild-tree wild-mix" },
+  { args = "--config bench/configs/round2-rawmix-lag.json --strategies mix-bald50-modes50-w40+ep-rawmix-lag18 random --seed-set holdout --reps 2 --first-rep 2 --budget 400 --snr 0 1 2 3 --families wild-tree wild-mix" },
+  { args = "--config bench/configs/round2-rawmix-lag.json --strategies mix-bald50-modes50-w40+ep-rawmix-lag18 random --seed-set holdout --reps 2 --first-rep 4 --budget 400 --snr 0 1 2 3 --families wild-tree wild-mix" },
+]

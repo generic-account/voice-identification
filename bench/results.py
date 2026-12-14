@@ -2,7 +2,7 @@
 
 import json
 
-SEED_SETS = ("pilot", "tune", "confirm")
+SEED_SETS = ("pilot", "tune", "confirm", "holdout")
 
 
 def listener_key(row):

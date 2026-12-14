@@ -4,17 +4,34 @@ Families follow docs/research/preference-learning.md, section 5. Taste is built 
 latent directions that are often not PCA components: random mixes of the raw
 measurements, a few measurements alone, or measurements the components miss, so
 the models are tested outside their own assumptions.
+
+The held-out wild families are for confirmation only. Their liked areas are
+inferred from the initial utility. On a symmetric 10-nearest-neighbor graph over
+standardized PCs, raw measurements and residuals, keep the top 10% of voices
+(including cutoff ties). Merge connected equal-utility voices into plateaus.
+Each plateau flows to its highest adjacent plateau if that plateau is strictly
+higher, with ties resolved by pool order. A peak's basin is a liked area if it
+contains at least three voices and the peak reaches halfway from the pool mean
+to the best utility.
 """
 
 from dataclasses import dataclass, field
 
 import numpy as np
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import connected_components
+from scipy.spatial.distance import cdist, pdist, squareform
 from scipy.special import ndtr as norm_cdf
+
+from .model import matern52
+from .voices import standardize
 
 FAMILIES = [
     "null", "monotone", "threshold", "peak", "multi", "ridge",
     "interaction", "offpca", "idiosyncratic", "shared",
 ]
+HELDOUT_FAMILIES = ["wild-gp", "wild-net", "wild-tree", "wild-mix"]
+ALL_FAMILIES = FAMILIES + HELDOUT_FAMILIES
 # Utility spread over choice noise. Agreement with one's own taste on random pairs:
 # 0.5 -> 70%, 0.7 -> 75%, 1.4 -> 85%, 2.1 -> 90%.
 SIGNAL_TO_NOISE = [0.5, 0.7, 1.4, 2.1]
@@ -90,7 +107,126 @@ def basins(contributions, heights):
     return [(strongest == m) & (contributions[:, m] >= 0.5 * heights[m]) for m in range(len(heights))]
 
 
+def wild_modes(pool, utility):
+    """Find disjoint high-utility basins, including when a tree creates tied leaves."""
+    if len(utility) < 3 or utility.max() == utility.min():
+        return []
+    cutoff = np.sort(utility)[-((len(utility) + 9) // 10)]
+    top = np.flatnonzero(utility >= cutoff)
+    points = standardize(np.column_stack((pool.pcs, pool.raw, pool.residual)))
+    distance = cdist(points[top], points, metric="sqeuclidean")
+    distance[np.arange(len(top)), top] = np.inf
+    neighbors = np.argsort(distance, axis=1, kind="stable")[:, :min(10, len(points) - 1)]
+
+    # Form edges between top voices using neighbors from the full pool.
+    positions = np.full(len(points), -1)
+    positions[top] = np.arange(len(top))
+    destinations = positions[neighbors.ravel()]
+    keep = destinations >= 0
+    source = np.repeat(np.arange(len(top)), neighbors.shape[1])[keep]
+    destination = destinations[keep]
+    source, destination = np.r_[source, destination], np.r_[destination, source]
+
+    heights = utility[top]
+    tied = heights[source] == heights[destination]
+    plateaus = csr_matrix((np.ones(tied.sum()), (source[tied], destination[tied])),
+                          shape=(len(top), len(top)))
+    count, labels = connected_components(plateaus, directed=False)
+    first = np.full(count, len(top))
+    np.minimum.at(first, labels, np.arange(len(top)))
+    # Lower ranks are better, with pool order breaking ties between plateaus.
+    order = np.lexsort((first, -heights[first]))
+    rank = np.empty(count, dtype=int)
+    rank[order] = np.arange(count)
+    next_rank = np.arange(count)
+    uphill = heights[source] < heights[destination]
+    np.minimum.at(next_rank, rank[labels[source[uphill]]], rank[labels[destination[uphill]]])
+    roots = np.arange(count)
+    for index, higher in enumerate(next_rank):
+        roots[index] = roots[higher]
+
+    basin = roots[rank[labels]]
+    minimum_height = (utility.mean() + utility.max()) / 2
+    modes = []
+    for peak, size in enumerate(np.bincount(basin, minlength=count)):
+        if size >= 3 and heights[first[order[peak]]] >= minimum_height:
+            mask = np.zeros(len(points), dtype=bool)
+            mask[top[basin == peak]] = True
+            modes.append(mask)
+    return modes
+
+
+def wild_inputs(pool, rng):
+    blocks = []
+    for matrix in (pool.pcs, pool.raw, pool.residual):
+        columns = rng.choice(matrix.shape[1], size=min(matrix.shape[1], rng.integers(2, 5)),
+                             replace=False)
+        blocks.append(matrix[:, columns])
+    return standardize(np.column_stack(blocks))
+
+
+def wild_gp(pool, rng):
+    points = wild_inputs(pool, rng)
+    distances = pdist(points)
+    scale = np.exp(rng.uniform(np.log(0.45), np.log(1.6)))
+    length = max(scale * np.median(distances), 1e-8)
+    covariance = matern52(squareform(distances), length)
+    variance = rng.uniform(0, 0.2)
+    covariance *= 1 - variance
+    covariance.flat[::len(points) + 1] += variance + 1e-8
+    return np.linalg.cholesky(covariance) @ rng.normal(size=len(points))
+
+
+def wild_net(pool, rng):
+    points = wild_inputs(pool, rng)
+    width = rng.integers(3, 9)
+    hidden = standardize(points @ rng.normal(size=(points.shape[1], width)))
+    for _ in range(rng.integers(1, 3)):
+        weights = rng.normal(size=(hidden.shape[1], rng.integers(5, 17)))
+        projected = hidden @ weights / np.sqrt(hidden.shape[1]) + rng.normal(0, 0.5, weights.shape[1])
+        if rng.integers(2):
+            hidden = np.tanh(rng.uniform(1, 3) * projected)
+        else:
+            hidden = np.maximum(projected, 0)
+    return hidden @ rng.normal(size=hidden.shape[1])
+
+
+def wild_tree(pool, rng):
+    def grow(raw, depth):
+        if depth == 0 or len(raw) < 4:
+            return np.full(len(raw), rng.normal())
+        column = raw[:, rng.integers(raw.shape[1])]
+        left = column <= np.quantile(column, rng.uniform(0.2, 0.8))
+        if left.all():
+            return np.full(len(raw), rng.normal())
+        values = np.empty(len(raw))
+        values[left] = grow(raw[left], depth - 1)
+        values[~left] = grow(raw[~left], depth - 1)
+        return values
+
+    return sum(grow(pool.raw, rng.integers(2, 5)) for _ in range(rng.integers(3, 7)))
+
+
+def wild_mix(pool, rng):
+    components = rng.choice(list(WILD_GENERATORS), size=rng.integers(2, 4), replace=False)
+    standard = rng.choice([family for family in FAMILIES if family not in ("null", "shared")])
+    weights = rng.dirichlet(np.ones(len(components)))
+    share = rng.uniform(0.1, 0.35)
+    wild = sum(np.sqrt(weight) * unit(WILD_GENERATORS[name](pool, rng))
+               for name, weight in zip(components, weights))
+    base, _, _ = make_utility(standard, pool, rng)
+    return np.sqrt(1 - share) * unit(wild) + np.sqrt(share) * base
+
+
+WILD_GENERATORS = {"wild-gp": wild_gp, "wild-net": wild_net, "wild-tree": wild_tree}
+
+
 def make_utility(family, pool, rng):
+    if family in HELDOUT_FAMILIES:
+        generate = wild_mix if family == "wild-mix" else WILD_GENERATORS[family]
+        utility = unit(generate(pool, rng))
+        return utility, wild_modes(pool, utility), family
+
     n = len(pool.ids)
     kind = rng.choice(["pc", "sparse", "dense"])
     modes = []

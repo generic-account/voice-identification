@@ -84,6 +84,40 @@ class SummaryTest(unittest.TestCase):
                 section = output.getvalue().split(f"### {heading}\n")[1].split("### ")[0]
                 self.assertIn(f"| candidate | {value} | {value} |", section)
 
+    def test_heldout_scorecard_is_separate_from_standard_composite(self):
+        standard, wild = [], []
+        for trial in (100, 200):
+            for strategy in ("random", "candidate"):
+                standard.append(row(strategy, 0, 0.5, family="multi", seed_set="holdout", trial=trial))
+                for family, accuracy in (("wild-gp", 0.25), ("wild-net", 0.75)):
+                    wild.append({**row(strategy, 0, accuracy if strategy == "candidate" else 0.5,
+                                       family=family, seed_set="holdout", trial=trial),
+                                 "ceiling_raw": 0.875, "mode_coverage": 0.625,
+                                 "shortlists": {"plain": {"mode_coverage": 0.625, "shortlist_regret": 0.125}}})
+        report, display = summarize(standard + wild)
+        card = report["holdout"]
+        ordinary = summarize(standard)[0]["holdout"]
+        for key in ("checkpoints", "tuning_composite"):
+            self.assertEqual(card[key], ordinary[key])
+        checkpoint = card["heldout"]["checkpoints"][200]
+        scores = checkpoint["strategies"]["candidate"]
+        self.assertEqual(scores["worst_family"], "wild-gp")
+        self.assertEqual(scores["per_family"], {"wild-gp": 0.25, "wild-net": 0.75})
+        self.assertEqual(scores["shortlists"]["plain"]["mode_coverage"], 0.625)
+        self.assertIsNone(scores["shortlists"]["plain"]["composite"])
+        self.assertEqual(checkpoint["paired_differences"]["candidate"]["accuracy"]["n"], 2)
+        self.assertEqual(summarize(wild)[0]["holdout"]["tuning_composite"], {})
+
+        output = io.StringIO()
+        with redirect_stdout(output):
+            print_report(report, display)
+        standard_md, wild_md = output.getvalue().split("## Held-out wild tastes")
+        self.assertNotIn("wild-gp", standard_md)
+        self.assertIn("| wild-gp | 0.500 | 0.500 | 0.500 | 0.875 |", wild_md)
+        self.assertIn("| candidate | 0.500 | wild-gp | 0.250 |", wild_md)
+        self.assertIn("| candidate | plain | 0.625 | 0.125 |", wild_md)
+        self.assertNotIn("Composite", wild_md)
+
     def test_paired_intervals_are_deterministic_when_rows_are_shuffled(self):
         rows = []
         for family, count in (("shared", 3), ("multi", 5)):

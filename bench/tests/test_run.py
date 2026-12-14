@@ -1,8 +1,10 @@
 import os
 os.environ["OPENBLAS_NUM_THREADS"] = "1"
 
+import io
 import json
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -10,7 +12,7 @@ from unittest.mock import patch
 import numpy as np
 
 from bench import run
-from bench.listeners import FAMILIES
+from bench.listeners import FAMILIES, HELDOUT_FAMILIES
 from bench.model import Model
 from bench.strategies import STRATEGIES, Selector, Strategy, load_strategies
 from bench.voices import Pool
@@ -31,7 +33,7 @@ class SeedsTest(unittest.TestCase):
     def test_all_seed_streams_and_their_children_are_disjoint(self):
         states = {}
         for seed_set in run.SEED_SETS:
-            for family in FAMILIES:
+            for family in (*FAMILIES, *HELDOUT_FAMILIES):
                 for snr_index in range(4):
                     for rep in (0, 1, 2, 7, 32, 103, 1000, 2**32):
                         args = (family, snr_index, rep, seed_set)
@@ -99,10 +101,47 @@ class SessionTest(unittest.TestCase):
     def setUpClass(cls):
         rng = np.random.default_rng(34)
         n = 72
-        pool = Pool(list(range(n)), rng.normal(size=(n, 10)), rng.normal(size=(n, 88)),
-                    [], rng.normal(size=(n, 88)))
-        with patch.object(run, "load_pool", return_value=pool):
+        cls.pool = Pool(list(range(n)), rng.normal(size=(n, 10)), rng.normal(size=(n, 88)),
+                        [], rng.normal(size=(n, 88)))
+        with patch.object(run, "load_pool", return_value=cls.pool):
             run.setup()
+
+    def test_wild_families_reject_pilot_and_tune_before_running(self):
+        for seed_set in ("pilot", "tune"):
+            errors = io.StringIO()
+            with self.subTest(seed_set=seed_set), redirect_stderr(errors), self.assertRaises(SystemExit) as failure:
+                run.main(["--seed-set", seed_set, "--families", "monotone", "wild-gp"])
+            self.assertEqual(failure.exception.code, 2)
+            self.assertIn("held-out families require --seed-set holdout or confirm", errors.getvalue())
+
+    def test_all_wild_families_run_on_a_voice_fixture(self):
+        config = Path(__file__).resolve().parents[1] / "configs" / "round2-rawmix-lag.json"
+        page = "mix-bald50-modes50-w40+ep-rawmix-lag18"
+        fixture = {
+            "axes": [{"group": group, "label": str(i)}
+                     for group, matrix in (("PCA", self.pool.pcs), ("Measurements", self.pool.raw))
+                     for i in range(matrix.shape[1])],
+            "voices": [{"id": i, "values": {"grandfather": values.tolist()}}
+                       for i, values in enumerate(np.column_stack((self.pool.pcs, self.pool.raw)))],
+        }
+        with TemporaryDirectory() as root:
+            voices, output = Path(root) / "voices.json", Path(root) / "results.jsonl"
+            voices.write_text(json.dumps(fixture))
+            with patch.dict(os.environ, BENCH_VOICES=str(voices)), redirect_stdout(io.StringIO()):
+                run.main(["--seed-set", "holdout", "--families", *HELDOUT_FAMILIES, "--snr", "0",
+                          "--reps", "1", "--budget", "30", "--strategies", page, "random",
+                          "--config", str(config), "--workers", "2", "--out", str(output)])
+            rows = list(run.read_rows(output))
+        self.assertCountEqual([(row["family"], row["strategy"], row["trial"]) for row in rows],
+                              [(family, strategy, trial) for family in HELDOUT_FAMILIES
+                               for strategy in (page, "random") for trial in (10, 25)])
+        for row in rows:
+            self.assertEqual((row["seed_set"], row["budget"]), ("holdout", 30))
+            self.assertTrue(np.isfinite(row["spearman"]))
+            self.assertTrue(np.isfinite(row["shortlist_regret"]))
+            if row["strategy"] == page:
+                self.assertTrue(np.isfinite(row["ceiling"]))
+                self.assertTrue(np.isfinite(row["ceiling_raw"]))
 
     def test_short_session_is_deterministic(self):
         job = ("multi", 2, 0, STRATEGIES["gp-bald"], 10, "confirm", True)

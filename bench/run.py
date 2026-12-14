@@ -25,7 +25,7 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")  # one thread per worker proc
 
 import numpy as np
 
-from .listeners import FAMILIES, SIGNAL_TO_NOISE, make_listener
+from .listeners import ALL_FAMILIES, FAMILIES, HELDOUT_FAMILIES, SIGNAL_TO_NOISE, make_listener
 from .model import Kernels, Model, matern52
 from .results import SEED_SETS, read_rows, resume_key
 from .strategies import STRATEGIES, Selector, load_strategies
@@ -190,20 +190,21 @@ def measure(listener, model, trial, held_out, shortlist_rng):
         "excess_logloss": float(kl.mean()),
         "overconfidence": float(np.abs(p_model - 0.5).mean()),
     }
-    if len(listener.modes) > 1:
+    measure_modes = len(listener.modes) > (0 if listener.family in HELDOUT_FAMILIES else 1)
+    if measure_modes:
         row["mode_coverage"] = float(np.mean([mask[diverse].any() for mask in listener.modes]))
         row["mode_coverage_plain"] = float(np.mean([mask[plain].any() for mask in listener.modes]))
     row["shortlists"] = {}
     for name, shortlist in shortlist_variants(model, shortlist_rng, diverse).items():
         metrics = {"shortlist_regret": float((best - u[shortlist].max()) / gap)}
-        if len(listener.modes) > 1:
+        if measure_modes:
             metrics["mode_coverage"] = float(np.mean([mask[shortlist].any() for mask in listener.modes]))
         row["shortlists"][name] = metrics
     return row
 
 
 def listener_entropy(family, snr_index, rep, seed_set):
-    entropy = [rep, FAMILIES.index(family), snr_index]
+    entropy = [rep, ALL_FAMILIES.index(family), snr_index]
     if seed_set != "pilot":
         entropy.extend([SEED_SET_TAG, SEED_SETS.index(seed_set)])
     return entropy
@@ -215,7 +216,7 @@ def listener_seed_sequence(family, snr_index, rep, seed_set):
 
 def shortlist_seed_sequence(family, snr_index, rep, seed_set):
     # Include the set index on pilot too: shortlist draws were added after the archive.
-    return np.random.SeedSequence([rep, FAMILIES.index(family), snr_index,
+    return np.random.SeedSequence([rep, ALL_FAMILIES.index(family), snr_index,
                                    SEED_SET_TAG, SEED_SETS.index(seed_set), SHORTLIST_TAG])
 
 
@@ -278,7 +279,7 @@ def family_multipliers(value):
     multipliers = {}
     for part in value.split(","):
         family, sep, count = part.partition("=")
-        if not sep or family not in FAMILIES or family in multipliers or not count.isdecimal() or int(count) < 1:
+        if not sep or family not in ALL_FAMILIES or family in multipliers or not count.isdecimal() or int(count) < 1:
             raise argparse.ArgumentTypeError(f"expected unique family=positive-integer entries, got {part!r}")
         multipliers[family] = int(count)
     return multipliers
@@ -300,7 +301,7 @@ def main(argv=None):
     parser.add_argument("--reps", type=int, default=4)
     parser.add_argument("--first-rep", type=int, default=0)
     parser.add_argument("--budget", type=int, default=200)
-    parser.add_argument("--families", nargs="+", choices=FAMILIES, default=FAMILIES)
+    parser.add_argument("--families", nargs="+", choices=ALL_FAMILIES, default=FAMILIES)
     parser.add_argument("--family-reps", type=family_multipliers, default={})
     parser.add_argument("--seed-set", choices=SEED_SETS, default="pilot")
     parser.add_argument("--config", type=Path)
@@ -312,6 +313,8 @@ def main(argv=None):
     parser.add_argument("--workers", type=int, default=cpus if "BURST_TASK" in os.environ else max(1, cpus - 2))
     parser.add_argument("--out", type=Path, default=Path("data/bench/results.jsonl"))
     args = parser.parse_args(burst_arguments(sys.argv[1:] if argv is None else argv))
+    if args.seed_set in ("pilot", "tune") and set(args.families).intersection(HELDOUT_FAMILIES):
+        parser.error("held-out families require --seed-set holdout or confirm")
     if args.first_rep < 0 or args.reps < 1 or args.workers < 1 or args.budget < CHECKPOINTS[0]:
         parser.error(f"need first rep ≥ 0, reps and workers ≥ 1, and budget ≥ {CHECKPOINTS[0]}")
     try:

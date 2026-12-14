@@ -88,3 +88,18 @@ Accuracy is Spearman divided by the listener's PCA ceiling, averaged with equal 
 Shortlist scores cover the plain top 10, four spacing thresholds, local maxima on each of two nearest-neighbor graphs, and a shortlist based on 64 posterior draws. Spacing, graph, and draw variants fill any remaining slots from the plain ranking. Liked areas found is averaged over listeners with at least two areas, including those in the shared and idiosyncratic families. Regret is measured for listeners with a taste. Honesty is mean absolute deviation from 0.5 on null listeners.
 
 The tuning composite equally weights accuracy, worst-family accuracy, liked areas found, and one minus regret, then averages the 100- and 200-comparison scores for each shortlist variant. Paired differences are candidate minus reference, with 95% bootstrap intervals on matched listeners. Lower regret and lower invented confidence are improvements. `--strategies` filters the displayed strategies while retaining the chosen reference for pairing. The report keeps seed sets in distinct sections when given multiple files.
+
+## Held-out wild tastes
+
+Use `configs/holdout-check.toml` to confirm a frozen rule on `holdout` seeds. The grid pairs the page rule with the built-in `random` strategy for six listeners per family and SNR, at 400 comparisons each. The runner also accepts wild families on `confirm` seeds. The Markdown report gives them a dedicated scorecard, and JSON places their checkpoints under `heldout`. The tuning composite uses the standard families. Wild coverage includes every listener with at least one eligible basin, as defined in `listeners.py`.
+
+Calibration used the 857-voice pool and 24 draws per family with `SeedSequence([0x57494C44, family_index, rep])`, indexed in `HELDOUT_FAMILIES` order. Only the cross-validated ceiling and basin counts were measured on these calibration draws.
+
+| Family | PCA ceiling mean | All-input ceiling mean | All-input ceiling 10th–90th percentile | Liked areas per taste (min–max) |
+|---|---:|---:|---:|---:|
+| `wild-gp` | 0.455 | 0.631 | 0.504–0.812 | 4–13 |
+| `wild-net` | 0.613 | 0.846 | 0.738–0.933 | 2–14 |
+| `wild-tree` | 0.462 | 0.590 | 0.488–0.673 | 4–14 |
+| `wild-mix` | 0.536 | 0.683 | 0.550–0.826 | 3–12 |
+
+As a check for near-linear tastes, the same cross-validation with a linear-only kernel reached 0.95 Spearman for one of the 24 network draws and zero draws in each of the other families.
