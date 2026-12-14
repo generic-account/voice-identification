@@ -9,6 +9,7 @@ import { GpModel, GpSpace, makeRng } from "../web/gp.mjs";
 import { poolFromVoices } from "../web/voices-model.mjs";
 
 const voicesPath = process.argv[2] ?? "data/explorer/voices.json";
+const methods = process.argv.slice(3); // optional evidence names to time a subset
 const SIZES = [50, 100, 200, 400];
 const rng = makeRng("time-gp");
 let pcs;
@@ -46,21 +47,27 @@ for (let t = 0; t <= Math.max(...SIZES); t++) {
   comparisons.push([i, j, taste[i] - taste[j] + rng.normal() > 0]);
 }
 
-for (const options of [{ lapse: 0.04, evidence: "fisher" }, { lapse: "fit", evidence: "hessian" }]) {
+for (const options of [{ lapse: 0.04, evidence: "fisher" }, { lapse: "fit", evidence: "hessian" },
+  { lapse: 0.04, evidence: "ep" }]) {
+  if (methods.length && !methods.includes(options.evidence)) continue;
   console.log(`\nlapse ${options.lapse}, evidence ${options.evidence}`);
   console.log("T | update | refit (candidates: kernel / mode / evidence / posterior) | V for pair variances | "
     + `${n - 1} pair variances | 50-voice covariance + 100 draws | compared voices | KA + V memory`);
+  if (options.evidence === "ep") console.log("EP breakdown below each row: prior support / sequential sites / sweep rebuild.");
   for (const T of SIZES) {
-    const model = new GpModel(space, options).restore(comparisons.slice(0, T));
+    const model = new GpModel(space, options);
+    // Refits depend on comparisons alone. Load the prefix without timing earlier refits.
+    for (const comparison of comparisons.slice(0, T)) model._record(...comparison);
     const refits = [];
-    let timing;
-    for (let repeat = 0; repeat < (T >= 200 && options.lapse === "fit" ? 1 : 3); repeat++) {
+    const repeats = T >= 200 && (options.lapse === "fit" || options.evidence === "ep") ? 1 : 3;
+    for (let repeat = 0; repeat < repeats; repeat++) {
       started = now();
       model.refit();
-      refits.push(now() - started);
-      timing = model.lastRefit.timing;
+      refits.push({ total: now() - started, timing: model.lastRefit.timing });
     }
-    const candidates = model.lastRefit.candidates.length;
+    refits.sort((a, b) => a.total - b.total);
+    const { total, timing } = refits[refits.length >> 1];
+    const candidates = model.lastRefit.candidates;
     const updates = [];
     for (let repeat = 0; repeat < 5; repeat++) {
       started = now();
@@ -86,8 +93,14 @@ for (const options of [{ lapse: 0.04, evidence: "fisher" }, { lapse: "fit", evid
     const compared = new Set([...model.first, ...model.second]).size;
     const bytes = model.KA.byteLength + model.posterior.V.byteLength;
     const parts = ["kernel", "mode", "evidence", "posterior"].map(name => ms(timing[name])).join(" / ");
-    console.log(`${T} | ${ms(median(updates))} (add ${ms(add)}) | ${ms(median(refits))} (${candidates}: ${parts}) | `
+    console.log(`${T} | ${ms(median(updates))} (add ${ms(add)}) | ${ms(total)} (${candidates.length}: ${parts}) | `
       + `${ms(factor)} | ${ms(pairs)} | ${ms(draws)} | ${compared} | ${MB(bytes)}`);
+    if (options.evidence === "ep") {
+      const parts = ["epBasis", "epSites", "epRebuild"].map(name => ms(timing[name])).join(" / ");
+      const sweeps = candidates.reduce((sum, c) => sum + c.epSweeps, 0);
+      const fallbacks = candidates.filter(c => c.fellBack).length;
+      console.log(`    EP: ${parts} (${sweeps} sweeps, rank ${candidates[0].rank}, ${fallbacks} fallbacks)`);
+    }
   }
 }
 

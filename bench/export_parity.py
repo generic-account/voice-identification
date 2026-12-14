@@ -25,6 +25,7 @@ import numpy as np
 from scipy.special import log_ndtr, ndtr
 
 from bench import model as gp
+from bench.ep import fit_ep
 from bench.voices import load_pool
 
 FIXTURES = Path("tests/fixtures")
@@ -71,11 +72,14 @@ def fixed_pairs(n, seed, count=40):
 
 
 class Recorder:
-    """Records every evidence evaluation made through gp._evidence_at_mode."""
+    """Record the grid scores and the final posterior's Laplace evidence call."""
 
-    def __init__(self):
+    def __init__(self, model):
+        self.model = model
         self.calls = []
+        self.scores = []
         self.original = gp._evidence_at_mode
+        self.original_score = model._refit_score
 
     def __call__(self, Kg, fit, evidence, on_fallback=None, fisher_factor=None):
         fell = []
@@ -89,16 +93,29 @@ class Recorder:
         _, g, _, gradient, _ = fit
         negative = int(np.sum(gradient * (g + gradient) < 0))
         self.calls.append(dict(evidence=float(value), fell_back=bool(fell), negative=negative,
+                               method="fisher" if fell else evidence,
                                signed=evidence == "hessian" and negative > 0 and not fell))
         return value, factor
 
+    def score(self, Kg, y, lapse, fit):
+        calls = len(self.calls)
+        fallbacks = self.model.evidence_fallbacks
+        evidence = self.original_score(Kg, y, lapse, fit)
+        fell_back = self.model.evidence_fallbacks > fallbacks
+        call = self.calls[-1] if len(self.calls) > calls else None
+        method = self.model.evidence if call is None else call["method"]
+        self.scores.append(dict(evidence=float(evidence), fell_back=fell_back, method=method,
+                                negative=call["negative"] if call else 0))
+        return evidence
+
     def __enter__(self):
-        self.calls = []
         gp._evidence_at_mode = self
+        self.model._refit_score = self.score
         return self
 
     def __exit__(self, *exc):
         gp._evidence_at_mode = self.original
+        del self.model._refit_score
 
 
 def grid(kernels, model):
@@ -122,17 +139,12 @@ def run_case(name, pcs, options, comparisons, checkpoints, pair_seed):
     for T, comparison in enumerate(comparisons, 1):
         refit = T in gp.Model.REFIT_AT
         candidates = grid(kernels, model) if refit else []
-        with Recorder() as recorder:
+        with Recorder(model) as recorder:
             model.add(*comparison)
-        if len(recorder.calls) != len(candidates) + 1:
-            raise RuntimeError(f"{name} T={T}: expected {len(candidates) + 1} evidence calls, "
-                               f"saw {len(recorder.calls)}")
+        if len(recorder.scores) != len(candidates) or not recorder.calls:
+            raise RuntimeError(f"{name} T={T}: expected {len(candidates)} grid scores and a posterior call")
         negative_seen += sum(call["signed"] for call in recorder.calls)
-        scored = []
-        for hyper, call in zip(candidates, recorder.calls):
-            evidence = call["evidence"] - (gp.FALLBACK_PENALTY if call["fell_back"] else 0.0)
-            scored.append(dict(hyper=hyper, evidence=evidence, fell_back=call["fell_back"],
-                               negative=call["negative"]))
+        scored = [dict(hyper=hyper, **score) for hyper, score in zip(candidates, recorder.scores)]
         if refit:
             best = max(scored, key=lambda item: item["evidence"])  # first maximum, as the stable sort
             if best["hyper"] != model.hyper:
@@ -212,6 +224,20 @@ def laplace_cases():
     return out
 
 
+def ep_cases():
+    # A surprising choice at the end yields a tilted variance increase (negative
+    # site precision). Compare both the sweep-cap result and the converged result.
+    Kg = np.full((10, 10), 16.0)
+    y = np.array([1.0] * 9 + [-1.0])
+    out = []
+    for max_sweeps in (1, 80):
+        fit = fit_ep(Kg, y, 0.04, max_sweeps=max_sweeps)
+        out.append(dict(Kg=Kg.tolist(), y=y.tolist(), lapse=0.04, max_sweeps=max_sweeps,
+                        evidence=fit.log_evidence, converged=bool(fit.converged),
+                        rank=fit.basis.shape[1]))
+    return out
+
+
 def write(path, payload):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, separators=(",", ":")) + "\n")
@@ -220,6 +246,7 @@ def write(path, payload):
 
 def synthetic():
     pcs = small_pool()
+    ep_options = dict(lapse=0.04, evidence="ep")
     cases = [
         run_case("pilot-lapse-0.04-fisher", pcs, dict(lapse=0.04, evidence="fisher"),
                  make_comparisons(pcs, 64, seed=1), CHECKPOINTS, pair_seed=101),
@@ -228,18 +255,24 @@ def synthetic():
         run_case("negative-curvature-lapse-0.15-hessian", pcs, dict(lapse=0.15, evidence="hessian"),
                  make_comparisons(pcs, 64, seed=13, strength=6.0, noise=0.3, flip=0.1),
                  CHECKPOINTS, pair_seed=103),
+        run_case("small-lapse-0.04-ep", pcs, ep_options,
+                 make_comparisons(pcs, 64, seed=7), CHECKPOINTS, pair_seed=107),
+        run_case("repeated-pair-lapse-0.04-ep", pcs, ep_options,
+                 [[0, 1, i % 7 != 6] for i in range(31)], (9, 10, 20, 30, 31), pair_seed=108),
     ]
     if cases[2]["negative_curvature_fits"] == 0:
         raise RuntimeError("the negative-curvature case produced no signed factorization; change its seed")
     write(FIXTURES / "gp-parity-small.json", dict(
         source="bench/export_parity.py", pcs=pcs.tolist(), cases=cases,
         special=special_functions(), likelihood=likelihood_cases(), factor=factor_cases(),
-        laplace=laplace_cases()))
+        laplace=laplace_cases(), ep=ep_cases()))
     shaped = shaped_pool()
     write(FIXTURES / "gp-parity-shaped.json", dict(
         source="bench/export_parity.py", pcs=shaped.tolist(), cases=[
             run_case("shaped-857-lapse-fit-hessian", shaped, dict(lapse="fit", evidence="hessian"),
                      make_comparisons(shaped, 100, seed=4), (10, 30, 45, 55, 80, 100), pair_seed=104),
+            run_case("shaped-857-lapse-0.04-ep", shaped, ep_options,
+                     make_comparisons(shaped, 100, seed=9), (10, 30, 45, 55, 80, 100), pair_seed=109),
         ]))
 
 
@@ -251,6 +284,8 @@ def real(voices, out):
                  make_comparisons(pcs, 200, seed=5), REAL_CHECKPOINTS, pair_seed=105),
         run_case("real-lapse-fit-hessian", pcs, dict(lapse="fit", evidence="hessian"),
                  make_comparisons(pcs, 200, seed=6), REAL_CHECKPOINTS, pair_seed=106),
+        run_case("real-lapse-0.04-ep", pcs, dict(lapse=0.04, evidence="ep"),
+                 make_comparisons(pcs, 200, seed=5), REAL_CHECKPOINTS, pair_seed=110),
     ]
     write(Path(out), dict(source=str(voices), ids=list(pool.ids), pcs=pcs.tolist(), cases=cases))
 

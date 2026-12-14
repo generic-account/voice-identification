@@ -69,6 +69,7 @@ export function compareCase(space, testCase) {
           mismatches.push(`${where}: candidate ${k} is ${JSON.stringify(candidate.hyper)}`);
         }
         if (candidate.fellBack !== reference.fell_back) mismatches.push(`${where}: candidate ${k} fallback differs`);
+        if (candidate.method !== reference.method) mismatches.push(`${where}: candidate ${k} evidence method differs`);
       });
       track("candidates", candidates.map(c => c.evidence), point.candidates.map(c => c.evidence));
     }

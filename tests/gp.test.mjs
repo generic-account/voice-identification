@@ -5,8 +5,8 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 import {
-  GpModel, GpSpace, erf, erfc, evidenceAtMode, laplace, likelihoodTerms, logNdtr, makeRng, ndtr,
-  observedHalfLogdet, LinAlgError,
+  FALLBACK_PENALTY, GpModel, GpSpace, epBasis, erf, erfc, evidenceAtMode, fitEp, fitMode, laplace,
+  likelihoodTerms, logNdtr, makeRng, ndtr, observedHalfLogdet, refitScore, retryMode, LinAlgError,
 } from "../web/gp.mjs";
 import { poolFromVoices, votesToComparisons } from "../web/voices-model.mjs";
 import { TOLERANCE, compareCase, maxRelative, spaceFromRows } from "./gp-parity.mjs";
@@ -55,6 +55,20 @@ test("Laplace mode and evidence match on small hand-made cases", () => {
     assert.ok(maxRelative(fit.gradient, c.gradient) < TOLERANCE, `${label}: gradient`);
     assert.ok(maxRelative([fit.evidence], [c.evidence]) < TOLERANCE, `${label}: evidence`);
   }
+});
+
+test("EP matches Python on singular support, including skipped sites and the sweep cap", () => {
+  for (const c of fixture("gp-parity-small.json").ep) {
+    const basis = epBasis(Float64Array.from(c.Kg.flat()), c.y.length);
+    assert.equal(basis.rank, c.rank);
+    const result = fitEp(basis, c.y, c.lapse, { maxSweeps: c.max_sweeps });
+    assert.equal(result.converged, c.converged);
+    assert.ok(maxRelative([result.evidence], [c.evidence]) < TOLERANCE);
+    if (result.converged) assert.ok(result.skipped > 0);
+  }
+  const basis = epBasis(Float64Array.from([2, -1, 1, -1, 2, 1, 1, 1, 2]), 3);
+  assert.equal(basis.rank, 2); // (0 − 1) + (1 − 2) = 0 − 2
+  assert.throws(() => epBasis(Float64Array.of(0, 1, 1, 0), 2), LinAlgError);
 });
 
 for (const name of ["gp-parity-small.json", "gp-parity-shaped.json"]) {
@@ -195,14 +209,77 @@ test("a dense posterior covariance agrees with the factored one", () => {
 });
 
 test("restore reproduces a one-by-one replay", () => {
-  for (const options of [{ lapse: 0.04, evidence: "fisher" }, { lapse: "fit" }]) {
+  for (const options of [{ lapse: 0.04, evidence: "fisher" }, { lapse: "fit" }, { evidence: "ep" }]) {
     for (const count of [7, 30, 47]) {
       const { space, model, comparisons } = syntheticModel(options, count);
       const restored = new GpModel(space, options).restore(comparisons);
       assert.deepEqual(restored.hyper, model.hyper);
-      assert.ok(maxRelative(restored.posterior.mean, model.posterior.mean) < 1e-6, `${count} comparisons`);
+      assert.deepEqual(restored.posterior.mean, model.posterior.mean, `${count} comparisons`);
+      assert.equal(restored.evidenceFallbacks, model.evidenceFallbacks);
     }
   }
+});
+
+test("restore follows the replay warm starts on the five-voice review example", () => {
+  const space = new GpSpace([[2.6, 0.5], [-0.7, -0.1], [-0.1, -0.8], [0.3, -1.4], [-0.4, 1]]);
+  const options = { lapse: 0.04, evidence: "fisher" };
+  const comparisons = "04 13 24 01 14 24 01 13 14 04 34 24 14 04 01 01 03 02 04 14 20 42"
+    .split(" ").map(([a, b]) => [+a, +b, true]);
+  const replayed = new GpModel(space, options);
+  for (const comparison of comparisons) replayed.add(...comparison);
+  const restored = new GpModel(space, options).restore(comparisons);
+  assert.deepEqual(restored.hyper, replayed.hyper);
+  assert.deepEqual(restored.posterior.mean, replayed.posterior.mean);
+  assert.ok(restored.posterior.mean[2] > 1.8);
+});
+
+test("invalid adds and restores leave history and posterior untouched", () => {
+  const space = new GpSpace([[0], [1], [2]]);
+  const model = new GpModel(space);
+  const prior = model.posterior;
+  for (const comparison of [[999, 0, true], [-1, 0, true], ["1", 0, true], [0.5, 0, true],
+    [0, 0, true], [0, 1, "false"], [0, 1]]) {
+    assert.throws(() => model.add(...comparison));
+    assert.throws(() => model.restore([[0, 1, true], comparison]));
+  }
+  assert.throws(() => model.restore([[0, 1, true], , [0, 1, true]]));
+  assert.equal(model.T, 0);
+  assert.deepEqual(model.first, []);
+  assert.deepEqual(model.second, []);
+  assert.equal(model.posterior, prior);
+  model.restore([[0, 1, true]]);
+  assert.equal(model.T, 1);
+});
+
+test("extreme zero-lapse gradients use the inverse Mills ratio in either tail", () => {
+  const terms = likelihoodTerms([-1e8, 1e8, -1e200], [1, -1, 1], 0);
+  assert.ok(maxRelative(terms.gradient, [1e8, -1e8, 1e200]) < 1e-14);
+  assert.deepEqual([...terms.fisher], [0, 0, 0]);
+});
+
+test("a capped mode reports its residual and converges when retried", () => {
+  const Kg = Float64Array.of(4, 1, 1, 4);
+  const y = Float64Array.of(1, -1);
+  const initial = fitMode(Kg, y, null, 0.04, true, 1);
+  assert.equal(initial.converged, false);
+  assert.ok(initial.residual > 1e-8);
+  const retried = retryMode(Kg, y, initial, 0.04);
+  assert.equal(retried.converged, true);
+  assert.ok(retried.residual < 1e-8);
+});
+
+test("refit retries a competitive capped candidate before choosing it", () => {
+  const space = new GpSpace([[0.3, -0.3], [0.3, -0.2], [0.6, 0.8], [-0.5, -0.2], [-1.1, -0.2]]);
+  const history = "14+ 02- 32- 43- 40- 13+ 34+ 23+ 40- 34+ 12- 01+ 04- 21+ 02- 41- 42- 01+ 42- 21- 43- 41- 24+ 10- 23+"
+    .split(" ").map(([a, b, chosen]) => [+a, +b, chosen === "+"]);
+  const model = new GpModel(space, { lapse: 0.15, evidence: "hessian" }).restore(history);
+  model.refit();
+  const winner = model.lastRefit.candidates.find(c => c.hyper === model.lastRefit.chosen);
+  assert.equal(winner.hyper.length, 1.4);
+  assert.equal(winner.hyper.scale, 4);
+  assert.equal(winner.retried, true);
+  assert.equal(winner.converged, true);
+  assert.ok(winner.residual < 1e-8);
 });
 
 test("posterior draws are seeded and have the posterior moments", () => {
@@ -223,6 +300,13 @@ test("posterior draws are seeded and have the posterior moments", () => {
   }
 });
 
+test("duplicate draw indices share one sample from the unique-voice posterior", () => {
+  const { model } = syntheticModel({ lapse: 0.04, evidence: "fisher" }, 12);
+  const distinct = model.posterior.draws([5, 0, 9], 3, makeRng(3));
+  const repeated = model.posterior.draws([5, 0, 5, 9, 0], 3, makeRng(3));
+  assert.deepEqual(repeated, distinct.map(([a, b, c]) => Float64Array.of(a, b, a, c, b)));
+});
+
 test("Fisher fallback ranks a non-PD Hessian candidate last", () => {
   // Two lapsed points with strong pull: positive determinant, two negative eigenvalues.
   const Kg = Float64Array.from([100, 0, 0, 100]);
@@ -232,12 +316,19 @@ test("Fisher fallback ranks a non-PD Hessian candidate last", () => {
   const hessian = evidenceAtMode(Kg, fit, "hessian");
   assert.equal(hessian.fellBack, true);
   assert.equal(hessian.evidence, evidenceAtMode(Kg, fit, "fisher").evidence);
+  assert.deepEqual(refitScore(Kg, fit, "ep", { converged: false }), {
+    evidence: hessian.evidence - FALLBACK_PENALTY, fellBack: true, method: "fisher",
+  });
+  const valid = fitMode(Kg, Float64Array.of(1, 1), null, 0.04);
+  assert.deepEqual(refitScore(Kg, valid, "ep"), {
+    evidence: evidenceAtMode(Kg, valid, "hessian").evidence, fellBack: true, method: "hessian",
+  });
 });
 
 test("unported options are refused", () => {
   const space = new GpSpace([[0, 1], [1, 0], [2, 2]]);
   for (const options of [{ average: "bma" }, { ard: true }, { learnMix: true }, { additive: true },
-    { inputs: "raw" }, { lapse: "best" }, { lapse: -0.1 }, { lapse: 1e-320 }, { evidence: "ep" }]) {
+    { inputs: "raw" }, { lapse: "best" }, { lapse: -0.1 }, { lapse: 1e-320 }, { evidence: "ep", lapse: "fit" }]) {
     assert.throws(() => new GpModel(space, options), Error, JSON.stringify(options));
   }
 });

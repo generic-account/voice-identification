@@ -9,9 +9,8 @@
 // - Laplace inference in the space of compared differences. Mode fitting follows the optional
 //   ("fast") path: a damped Newton step with a positive curvature floor and warm starts.
 //   Predictions use Fisher information.
-// - Evidence: "fisher" or "hessian" (the signed observed curvature of _ObservedFactor). A refit
-//   candidate whose observed mode precision is not positive definite falls back to Fisher evidence
-//   and ranks last (FALLBACK_PENALTY).
+// - Refit evidence: "ep" at fixed lapse, or Laplace evidence ("fisher" or "hessian"). EP failure
+//   falls back to the observed Hessian, then to penalized Fisher evidence if it is not PD.
 // - Refits at REFIT_AT over the discrete grid (shapes × scales, and LAPSES when lapse = "fit"),
 //   choosing by argmax (Model._refit_options, discrete path).
 //
@@ -101,7 +100,7 @@ function erfcxPositive(x) {
     return polevl(x, ERFC_P) / p1evl(x, ERFC_Q);
   }
   if (x < 1e8) return polevl(x, ERFC_R) / p1evl(x, ERFC_S);
-  return 1 / (x * Math.sqrt(Math.PI));
+  return (1 / Math.sqrt(Math.PI)) / x;
 }
 
 export function ndtr(a) {
@@ -119,29 +118,50 @@ export function logNdtr(a) {
   return Math.log1p(-erfc(t) / 2);
 }
 
+// φ(x)/Φ(x), with cancellation of the two Gaussian exponents in the left tail.
+export function inverseMills(x) {
+  if (x < -1) return Math.sqrt(2 / Math.PI) / erfcxPositive(-x * SQRT1_2);
+  return Math.exp(-0.5 * x * x - LOG_SQRT_2PI - logNdtr(x));
+}
+
 // ---- dense linear algebra on row-major Float64Array ------------------------------------------
 
 export class LinAlgError extends Error {}
 
 // Lower Cholesky factor of a symmetric matrix (lower triangle read). Throws when not PD,
 // with the same test as LAPACK dpotrf (a pivot that is not positive, or NaN).
-export function cholesky(A, n) {
-  const L = new Float64Array(n * n);
-  for (let j = 0; j < n; j++) {
-    const rj = j * n;
-    let d = A[rj + j];
-    for (let k = 0; k < j; k++) d -= L[rj + k] * L[rj + k];
-    if (!(d > 0)) throw new LinAlgError(`matrix is not positive definite (pivot ${j})`);
-    const ljj = Math.sqrt(d);
-    L[rj + j] = ljj;
-    for (let i = j + 1; i < n; i++) {
-      const ri = i * n;
-      let s = A[ri + j];
-      for (let k = 0; k < j; k++) s -= L[ri + k] * L[rj + k];
-      L[ri + j] = s / ljj;
+export function cholesky(A, n, L = new Float64Array(n * n)) {
+  for (let i = 0; i < n; i++) {
+    const ri = i * n;
+    for (let j = 0; j <= i; j++) {
+      const rj = j * n;
+      const d = A[ri + j] - rowDot(L, ri, rj, j);
+      if (i === j) {
+        if (!(d > 0)) throw new LinAlgError(`matrix is not positive definite (pivot ${i})`);
+        L[ri + i] = Math.sqrt(d);
+      } else {
+        L[ri + j] = d / L[rj + j];
+      }
     }
   }
   return L;
+}
+
+// Independent accumulators avoid a dependency chain in the inner product.
+export function rowDot(A, a, b, length) {
+  let s0 = 0;
+  let s1 = 0;
+  let s2 = 0;
+  let s3 = 0;
+  let k = 0;
+  for (; k + 3 < length; k += 4) {
+    s0 += A[a + k] * A[b + k];
+    s1 += A[a + k + 1] * A[b + k + 1];
+    s2 += A[a + k + 2] * A[b + k + 2];
+    s3 += A[a + k + 3] * A[b + k + 3];
+  }
+  for (; k < length; k++) s0 += A[a + k] * A[b + k];
+  return (s0 + s1) + (s2 + s3);
 }
 
 // Solve L x = b in place (L lower, n × n).
@@ -192,10 +212,9 @@ function sumLogDiagonal(L, n) {
 }
 
 // I + diag(root) Kg diag(root), as in _fisher_factor.
-function whitened(Kg, T, root) {
-  const M = new Float64Array(T * T);
+function whitened(Kg, T, root, M = new Float64Array(T * T)) {
   for (let i = 0; i < T; i++) {
-    for (let j = 0; j < T; j++) M[i * T + j] = root[i] * Kg[i * T + j] * root[j];
+    for (let j = 0; j <= i; j++) M[i * T + j] = root[i] * Kg[i * T + j] * root[j];
     M[i * T + i] += 1;
   }
   return M;
@@ -204,10 +223,9 @@ function whitened(Kg, T, root) {
 // ---- likelihood -------------------------------------------------------------------------------
 
 // log p, its gradient in g, and Fisher information, for choices y = ±1 (likelihood_terms).
-export function likelihoodTerms(g, y, lapse) {
+export function likelihoodTerms(g, y, lapse, gradient = new Float64Array(g.length),
+  fisher = new Float64Array(g.length)) {
   const T = g.length;
-  const gradient = new Float64Array(T);
-  const fisher = new Float64Array(T);
   let logP = 0;
   if (lapse !== MODEL_LAPSE) {
     for (let i = 0; i < T; i++) {
@@ -236,8 +254,7 @@ function choiceTerms(g, lapse) {
   if (lapse === 0) {
     const logp = logNdtr(g);
     const logq = logNdtr(-g);
-    const logSlope = -0.5 * g * g - LOG_SQRT_2PI;
-    return [logp, logq, Math.exp(logSlope - logp), Math.exp(logSlope - logq)];
+    return [logp, logq, inverseMills(g), inverseMills(-g)];
   }
   const p = lapse / 2 + (1 - lapse) * ndtr(g);
   const q = lapse === MODEL_LAPSE ? 1 - p : lapse / 2 + (1 - lapse) * ndtr(-g);
@@ -246,14 +263,36 @@ function choiceTerms(g, lapse) {
 }
 
 function logLikelihood(g, y, lapse) {
-  return likelihoodTerms(g, y, lapse).logP;
+  let logP = 0;
+  for (let i = 0; i < g.length; i++) {
+    if (lapse === 0) {
+      logP += logNdtr(y[i] * g[i]);
+    } else {
+      const p = lapse === MODEL_LAPSE
+        ? lapse / 2 + (1 - lapse) * ndtr(g[i])
+        : lapse / 2 + (1 - lapse) * ndtr(y[i] * g[i]);
+      logP += Math.log(lapse === MODEL_LAPSE && y[i] < 0 ? 1 - p : p);
+    }
+  }
+  return logP;
 }
 
 // ---- Laplace ----------------------------------------------------------------------------------
 
 // Maximize the log posterior in a = Kg⁻¹ g (_fit_mode). fast = the optional models' path:
 // cold-start guard, positive curvature floor, convergence on the stationarity residual.
-export function fitMode(Kg, y, warm, lapse, fast = true) {
+const MODE_TOLERANCE = 1e-8;
+
+function modeWorkspace(T) {
+  return {
+    scratch: new Float64Array(T), gradient: new Float64Array(T), fisher: new Float64Array(T),
+    root: new Float64Array(T), matrix: new Float64Array(T * T), factor: new Float64Array(T * T),
+    b: new Float64Array(T), Kb: new Float64Array(T), aNew: new Float64Array(T),
+  };
+}
+
+export function fitMode(Kg, y, warm, lapse, fast = true, maxIterations = fast ? 80 : 40,
+  workspace = modeWorkspace(y.length)) {
   const T = y.length;
   let a = new Float64Array(T);
   if (warm) a.set(warm.length > T ? warm.subarray(0, T) : warm);  // new pairs start with no pull
@@ -268,52 +307,50 @@ export function fitMode(Kg, y, warm, lapse, fast = true) {
       objective = cold;
     }
   }
-  const scratch = new Float64Array(T);
-  for (let iteration = 0; iteration < (fast ? 80 : 40); iteration++) {
-    const terms = likelihoodTerms(g, y, lapse);
-    const gradient = terms.gradient;
-    let fisher = terms.fisher;
-    if (fast) {
-      matVec(Kg, T, gradient, scratch);
-      let residual = 0;
-      for (let i = 0; i < T; i++) residual = Math.max(residual, Math.abs(scratch[i] - g[i]));
-      if (residual < 1e-8) break;
-      const floored = new Float64Array(T);
-      for (let i = 0; i < T; i++) floored[i] = Math.max(gradient[i] * (g[i] + gradient[i]), 0.05 * fisher[i]);
-      fisher = floored;
+  const { scratch, gradient, fisher, root, matrix, factor, b, Kb, aNew } = workspace;
+  let aTry = new Float64Array(T);
+  let gTry = new Float64Array(T);
+  const stationarity = () => {
+    matVec(Kg, T, gradient, scratch);
+    let residual = 0;
+    for (let i = 0; i < T; i++) residual = Math.max(residual, Math.abs(scratch[i] - g[i]));
+    return residual;
+  };
+  for (let iteration = 0; iteration < maxIterations && T; iteration++) {
+    likelihoodTerms(g, y, lapse, gradient, fisher);
+    if (fast && stationarity() < MODE_TOLERANCE) break;
+    for (let i = 0; i < T; i++) {
+      const curvature = fast ? Math.max(gradient[i] * (g[i] + gradient[i]), 0.05 * fisher[i]) : fisher[i];
+      root[i] = Math.sqrt(curvature);
+      b[i] = curvature * g[i] + gradient[i];
     }
-    const root = fisher.map(Math.sqrt);
-    const L = cholesky(whitened(Kg, T, root), T);
-    const b = new Float64Array(T);
-    for (let i = 0; i < T; i++) b[i] = fisher[i] * g[i] + gradient[i];
-    const Kb = matVec(Kg, T, b);
+    const L = cholesky(whitened(Kg, T, root, matrix), T, factor);
+    matVec(Kg, T, b, Kb);
     for (let i = 0; i < T; i++) Kb[i] *= root[i];
     forwardSolve(L, T, Kb);
     backSolve(L, T, Kb);
-    const aNew = new Float64Array(T);
     for (let i = 0; i < T; i++) aNew[i] = b[i] - root[i] * Kb[i];
     let step = 1.0;
-    let aTry;
-    let gTry;
     let value;
     for (;;) {  // halve the step until the objective does not fall
-      aTry = new Float64Array(T);
       for (let i = 0; i < T; i++) aTry[i] = a[i] + step * (aNew[i] - a[i]);
-      gTry = matVec(Kg, T, aTry);
+      matVec(Kg, T, aTry, gTry);
       value = -0.5 * dot(aTry, gTry) + logLikelihood(gTry, y, lapse);
       if (value >= objective - 1e-10 || step < 1e-3) break;
       step /= 2;
     }
     if (fast && value < objective - 1e-10) break;
     let change = 0;
-    for (let i = 0; i < T; i++) change = Math.max(change, Math.abs(gTry[i] - g[i]));
-    a = aTry;
-    g = gTry;
+    if (!fast) for (let i = 0; i < T; i++) change = Math.max(change, Math.abs(gTry[i] - g[i]));
+    [a, aTry] = [aTry, a];
+    [g, gTry] = [gTry, g];
     objective = value;
     if (!fast && change < 1e-6) break;
   }
-  const { logP, gradient, fisher } = likelihoodTerms(g, y, lapse);
-  return { a, g, logP, gradient, fisher };
+  const terms = likelihoodTerms(g, y, lapse);
+  gradient.set(terms.gradient);
+  const residual = stationarity();
+  return { a, g, ...terms, converged: residual < MODE_TOLERANCE, residual };
 }
 
 export function fisherFactor(Kg, T, fisher) {
@@ -382,6 +419,238 @@ export function laplace(Kg, y, warm, lapse, { fast = true, evidence = "fisher" }
   return { ...fit, root: factor.root, L: factor.L, evidence: scored.evidence, fellBack: scored.fellBack };
 }
 
+// ---- EP refit evidence (bench/ep.py) ------------------------------------------------------------
+
+// A square root on the prior's support. For repeated comparisons and cycles, pivoted
+// Cholesky drops null directions without jitter. The kernel's positive voice nugget
+// separates nonzero comparison directions from the roundoff-sized null directions.
+export function epBasis(Kg, T) {
+  let norm = 0;
+  for (let i = 0; i < T; i++) {
+    let row = 0;
+    for (let j = 0; j < T; j++) row += Math.abs(Kg[i * T + j]);
+    norm = Math.max(norm, row);
+  }
+  const tolerance = T * EPSILON * norm;
+  try {
+    const rows = cholesky(Kg, T);
+    const widths = Int32Array.from({ length: T }, (_, i) => i + 1);
+    if (widths.every((_, i) => rows[i * T + i] ** 2 > tolerance)) {
+      return { rows, widths, rank: T };
+    }
+  } catch (error) {
+    if (!(error instanceof LinAlgError)) throw error;
+  }
+
+  const order = Int32Array.from({ length: T }, (_, i) => i);
+  const residual = Float64Array.from(order, i => Kg[i * T + i]);
+  const root = new Float64Array(T * T);
+  let rank = 0;
+  for (; rank < T; rank++) {
+    let best = rank;
+    for (let j = rank + 1; j < T; j++) {
+      if (residual[order[j]] > residual[order[best]]) best = j;
+    }
+    const pivot = order[best];
+    if (!(residual[pivot] > tolerance)) break;
+    order[best] = order[rank];
+    order[rank] = pivot;
+    const diagonal = Math.sqrt(residual[pivot]);
+    root[pivot * T + rank] = diagonal;
+    for (let j = rank + 1; j < T; j++) {
+      const i = order[j];
+      const at = i * T;
+      const value = (Kg[at + pivot] - rowDot(root, at, pivot * T, rank)) / diagonal;
+      root[at + rank] = value;
+      residual[i] -= value * value;
+    }
+  }
+  // Check the Schur complement at termination, including off-diagonal entries in
+  // case a non-PSD input has zero residual diagonal and nonzero off-diagonals.
+  for (let i = rank; i < T; i++) {
+    const a = order[i] * T;
+    for (let j = rank; j <= i; j++) {
+      const b = order[j];
+      if (!(Math.abs(Kg[a + b] - rowDot(root, a, b * T, rank)) <= tolerance)) {
+        throw new LinAlgError("compared-difference covariance is not positive semidefinite");
+      }
+    }
+  }
+  const widths = new Int32Array(T);
+  const rows = new Float64Array(T * rank);
+  for (let i = 0; i < T; i++) {
+    const original = order[i];
+    const width = Math.min(i + 1, rank);
+    widths[original] = width;
+    rows.set(root.subarray(original * T, original * T + width), original * rank);
+  }
+  return { rows, widths, rank };
+}
+
+// Add weight * x xᵀ, touching just the lower triangle. Both EP rank-one operations
+// share this loop. For the precision rebuild, trailing basis entries may be zero.
+function addOuterLower(A, stride, width, x, start, weight) {
+  for (let i = 0; i < width; i++) {
+    const row = i * stride;
+    const v = weight * x[start + i];
+    let j = 0;
+    for (; j + 3 <= i; j += 4) {
+      A[row + j] += v * x[start + j];
+      A[row + j + 1] += v * x[start + j + 1];
+      A[row + j + 2] += v * x[start + j + 2];
+      A[row + j + 3] += v * x[start + j + 3];
+    }
+    for (; j <= i; j++) A[row + j] += v * x[start + j];
+  }
+}
+
+function epWorkspace(T, rank) {
+  return {
+    precision: new Float64Array(T), linear: new Float64Array(T), mean: new Float64Array(T),
+    covariance: new Float64Array(T * T), column: new Float64Array(T),
+    matrix: new Float64Array(rank * rank), factor: new Float64Array(rank * rank),
+    natural: new Float64Array(rank), whiteMean: new Float64Array(rank),
+    projected: new Float64Array(T * rank),
+  };
+}
+
+function gpClock() {
+  return globalThis.performance?.now() ?? Date.now();
+}
+
+export function fitEp(basis, y, lapse, { scale = 1, maxSweeps = 80, timing, workspace } = {}) {
+  if (!Number.isInteger(maxSweeps) || maxSweeps < 1) throw new RangeError("maxSweeps must be positive");
+  const T = y.length;
+  const { rows, widths, rank } = basis;
+  if (!rank) return { evidence: -T * LOG2, converged: true, sweeps: 0 };
+  const { precision, linear, mean, covariance, column, matrix, factor, natural, whiteMean, projected }
+    = workspace ?? epWorkspace(T, rank);
+  precision.fill(0);
+  linear.fill(0);
+  mean.fill(0);
+  const scale2 = scale * scale;
+  for (let i = 0; i < T; i++) {
+    for (let j = 0; j <= i; j++) {
+      covariance[i * T + j] = scale2 * rowDot(rows, i * rank, j * rank, Math.min(widths[i], widths[j]));
+    }
+  }
+  let converged = false;
+  let sweeps = 0;
+  let skipped = 0;
+  let naturalDot = 0;
+  for (; sweeps < maxSweeps;) {
+    sweeps += 1;
+    let tick = timing && gpClock();
+    let maxChange = 0;
+    for (let i = 0; i < T; i++) {
+      const row = i * T;
+      const marginal = covariance[row + i];
+      if (marginal === 0) continue;
+      const fraction = 1 - precision[i] * marginal;
+      if (!(marginal > 0 && fraction > 0)) throw new LinAlgError("invalid EP cavity variance");
+      const variance = marginal / fraction;
+      const cavity = (mean[i] - marginal * linear[i]) / fraction;
+      const spread = Math.sqrt(1 + variance);
+      const z = y[i] * cavity / spread;
+      const ratio = lapse === 0 ? inverseMills(z)
+        : (1 - lapse) * Math.exp(-0.5 * z * z - LOG_SQRT_2PI) / (lapse / 2 + (1 - lapse) * ndtr(z));
+      const curvature = ratio * (z + ratio) / (1 + variance);
+      if (curvature < 0) {
+        skipped += 1;
+        continue;
+      }
+      const varianceRatio = 1 - variance * curvature;
+      const dp = 0.7 * (curvature / varianceRatio - precision[i]);
+      const dl = 0.7 * ((y[i] * ratio / spread + curvature * cavity) / varianceRatio - linear[i]);
+      maxChange = Math.max(maxChange, Math.abs(dp), Math.abs(dl));
+      const denom = 1 + dp * marginal;
+      if (!(denom > 0)) throw new LinAlgError("invalid EP site update");
+      const meanWeight = (dl - dp * mean[i]) / denom;
+      for (let j = 0; j <= i; j++) column[j] = covariance[row + j];
+      for (let j = i + 1; j < T; j++) column[j] = covariance[j * T + i];
+      for (let j = 0; j < T; j++) mean[j] += column[j] * meanWeight;
+      if (dp !== 0) addOuterLower(covariance, T, T, column, 0, -dp / denom);
+      precision[i] += dp;
+      linear[i] += dl;
+    }
+    if (timing) {
+      const now = gpClock();
+      timing.epSites += now - tick;
+      tick = now;
+    }
+
+    converged = maxChange < 1e-7;
+    // The sequential updates already represent the current Gaussian. Refresh from
+    // the sites every eight sweeps and at exit to bound accumulated roundoff.
+    if (!converged && sweeps < maxSweeps && sweeps % 8 !== 0) continue;
+    matrix.fill(0);
+    natural.fill(0);
+    for (let i = 0; i < rank; i++) matrix[i * rank + i] = 1;
+    for (let i = 0; i < T; i++) {
+      if (precision[i] !== 0) addOuterLower(matrix, rank, widths[i], rows, i * rank, precision[i] * scale2);
+      for (let j = 0; j < widths[i]; j++) natural[j] += scale * linear[i] * rows[i * rank + j];
+    }
+    cholesky(matrix, rank, factor);
+    whiteMean.set(natural);
+    forwardSolve(factor, rank, whiteMean);
+    naturalDot = dot(whiteMean, whiteMean);
+    backSolve(factor, rank, whiteMean);
+    for (let i = 0; i < T; i++) {
+      const at = i * rank;
+      const row = projected.subarray(at, at + rank);
+      row.set(rows.subarray(at, at + rank));
+      forwardSolve(factor, rank, row);
+      mean[i] = scale * dot(rows.subarray(at, at + widths[i]), whiteMean, widths[i]);
+    }
+    for (let i = 0; i < T; i++) {
+      for (let j = 0; j <= i; j++) covariance[i * T + j] = scale2 * rowDot(projected, i * rank, j * rank, rank);
+    }
+    if (timing) timing.epRebuild += gpClock() - tick;
+    if (converged) break;
+  }
+  let correction = 0;
+  for (let i = 0; i < T; i++) {
+    const marginal = covariance[i * T + i];
+    const fraction = 1 - precision[i] * marginal;
+    if (!(fraction > 0)) throw new LinAlgError("invalid final EP cavity variance");
+    const variance = marginal / fraction;
+    const cavity = (mean[i] - marginal * linear[i]) / fraction;
+    const z = y[i] * cavity / Math.sqrt(1 + variance);
+    const tilted = lapse === 0 ? logNdtr(z) : Math.log(lapse / 2 + (1 - lapse) * ndtr(z));
+    const denom = 1 + precision[i] * variance;
+    const site = -0.5 * Math.log(denom)
+      + (variance * linear[i] ** 2 + 2 * cavity * linear[i] - precision[i] * cavity ** 2) / (2 * denom);
+    correction += tilted - site;
+  }
+  const evidence = 0.5 * naturalDot - sumLogDiagonal(factor, rank) + correction;
+  return { evidence, converged: converged && Number.isFinite(evidence), sweeps, skipped };
+}
+
+// Match Model._refit_score: a failed EP evaluation counts once, even if its Hessian
+// also fails. Only a Fisher fallback receives the ranking penalty.
+export function refitScore(Kg, fit, method, ep = null) {
+  if (method === "ep" && ep?.converged) {
+    return { evidence: ep.evidence, fellBack: false, method: "ep" };
+  }
+  const laplaceMethod = method === "ep" ? "hessian" : method;
+  const score = evidenceAtMode(Kg, fit, laplaceMethod);
+  return {
+    evidence: score.evidence - (score.fellBack ? FALLBACK_PENALTY : 0),
+    fellBack: method === "ep" || score.fellBack,
+    method: score.fellBack ? "fisher" : laplaceMethod,
+  };
+}
+
+export function retryMode(Kg, y, initial, lapse, workspace) {
+  const continued = fitMode(Kg, y, initial.a, lapse, true, 160, workspace);
+  if (continued.converged) return continued;
+  const cold = fitMode(Kg, y, null, lapse, true, 160, workspace);
+  const objective = fit => fit.logP - 0.5 * dot(fit.a, fit.g);
+  if (objective(cold) > objective(continued) + 1e-10) return cold;
+  if (cold.converged && objective(cold) >= objective(continued) - 1e-10) return cold;
+  return continued;
+}
+
 // ---- inputs and kernels -----------------------------------------------------------------------
 
 // The pool's model inputs: centered components, plus the scalars that set the kernel units
@@ -394,12 +663,19 @@ export class GpSpace {
   constructor(pcs, n = pcs.length, d = undefined) {
     // pcs: array of rows, or a row-major Float64Array with n and d given.
     if (!(pcs instanceof Float64Array)) {
-      d = pcs[0].length;
+      if (!Array.isArray(pcs) || !pcs.length || n !== pcs.length) throw new TypeError("invalid PCA rows");
+      d = pcs[0]?.length;
       const flat = new Float64Array(n * d);
-      pcs.forEach((row, i) => flat.set(row, i * d));
+      for (const [i, row] of pcs.entries()) {
+        if (row?.length !== d || !Array.from(row).every(Number.isFinite)) throw new TypeError("invalid PCA row");
+        flat.set(row, i * d);
+      }
       pcs = flat;
     }
-    if (!(n >= 2) || !(d >= 1) || pcs.length !== n * d) throw new Error("need at least two voices");
+    if (!Number.isSafeInteger(n) || !Number.isSafeInteger(d) || n < 2 || d < 1 || pcs.length !== n * d) {
+      throw new Error("need at least two voices and one PCA axis");
+    }
+    if (!pcs.every(Number.isFinite)) throw new TypeError("invalid PCA values");
     this.n = n;
     this.d = d;
     const x = new Float64Array(n * d);
@@ -445,7 +721,7 @@ export class GpSpace {
   }
 
   linear(i, j) {
-    return this.innerProduct(i, j) / this.trace * this.n;  // average diagonal 1
+    return this.trace === 0 ? 0 : this.innerProduct(i, j) / this.trace * this.n;  // average diagonal 1
   }
 
   // Unit-scale kernel weights for a gp setting (Model._unit, one block, no additive part).
@@ -552,6 +828,8 @@ export class Posterior {
       this.L = new Float64Array(0);
       this.evidence = 0.0;
       this.fellBack = false;
+      this.converged = true;
+      this.residual = 0;
       return;
     }
     const Kg = new Float64Array(T * T);   // KA[first] − KA[second]
@@ -566,6 +844,8 @@ export class Posterior {
     this.L = fit.L;
     this.evidence = fit.evidence;
     this.fellBack = fit.fellBack;
+    this.converged = fit.converged;
+    this.residual = fit.residual;
     this.gradient = fit.gradient;
     this.mean = new Float64Array(n);
     for (let v = 0; v < n; v++) {
@@ -655,8 +935,10 @@ export class Posterior {
   // Jitter grows from 1e-10 × mean variance until the factor exists (draws are for rules,
   // not for parity). Cost O(m²·T + m³ + count·m²).
   draws(index, count, rng) {
-    const m = index.length;
-    const C = this.covariance(index);
+    const unique = [...new Set(index)];
+    const m = unique.length;
+    const positions = new Map(unique.map((voice, i) => [voice, i]));
+    const C = this.covariance(unique);
     let scale = 0;
     for (let i = 0; i < m; i++) scale += C[i * m + i];
     scale = Math.max(scale / Math.max(m, 1), 1e-12);
@@ -676,11 +958,11 @@ export class Posterior {
       for (let i = 0; i < m; i++) z[i] = rng.normal();
       const f = new Float64Array(m);
       for (let i = 0; i < m; i++) {
-        let s = this.mean[index[i]];
+        let s = this.mean[unique[i]];
         for (let k = 0; k <= i; k++) s += L[i * m + k] * z[k];
         f[i] = s;
       }
-      out.push(f);
+      out.push(index.length === m ? f : Float64Array.from(index, voice => f[positions.get(voice)]));
     }
     return out;
   }
@@ -692,12 +974,31 @@ function validLapse(value) {
   return typeof value === "number" && (value === 0 || (MIN_LAPSE <= value && value <= 1));
 }
 
-const hyperKey = hyper => JSON.stringify(Object.keys(hyper).sort().map(name => [name, hyper[name]]));
+export function validateVoice(index, n) {
+  if (!Number.isInteger(index) || index < 0 || index >= n) throw new RangeError("invalid voice index");
+}
+
+export function validateComparisons(comparisons, n) {
+  if (!Array.isArray(comparisons)) throw new TypeError("comparisons must be an array");
+  for (const comparison of comparisons) {
+    if (!Array.isArray(comparison) || comparison.length !== 3) {
+      throw new TypeError("a comparison must contain two indices and a choice");
+    }
+    validateComparison(...comparison, n);
+  }
+}
+
+function validateComparison(first, second, choseFirst, n) {
+  validateVoice(first, n);
+  validateVoice(second, n);
+  if (first === second) throw new Error("a comparison needs two different voices");
+  if (typeof choseFirst !== "boolean") throw new TypeError("choice must be a boolean");
+}
 
 // Refit the gp kernel by evidence as comparisons arrive (Model with options, discrete path).
 //
-// options: lapse (number or "fit"), evidence ("hessian" or "fisher"; default "hessian" as in
-// Python's optional models), lapses (the "fit" grid), average ("argmax" only for now).
+// options: lapse (number or "fit"), evidence ("ep", "hessian" or "fisher"; default "hessian"),
+// lapses (the "fit" grid), average ("argmax" only). EP uses a fixed lapse (default 0.04).
 export class GpModel {
   constructor(space, { lapse = MODEL_LAPSE, evidence = "hessian", lapses = LAPSES, average = "argmax",
     ard = false, learnMix = false, additive = false, inputs = "pc10" } = {}) {
@@ -706,7 +1007,8 @@ export class GpModel {
       throw new Error("ard, learnMix, additive and non-pc10 inputs are not ported yet");
     }
     if (typeof lapse === "string" ? lapse !== "fit" : !validLapse(lapse)) throw new Error(`invalid lapse ${lapse}`);
-    if (evidence !== "hessian" && evidence !== "fisher") throw new Error(`invalid evidence ${evidence}`);
+    if (!["ep", "hessian", "fisher"].includes(evidence)) throw new Error(`invalid evidence ${evidence}`);
+    if (evidence === "ep" && lapse === "fit") throw new Error("EP needs a fixed lapse");
     lapses = [...new Set(lapses)];
     if (!lapses.length || !lapses.every(validLapse)) throw new Error("lapses must supply valid lapses");
     this.space = space;
@@ -776,10 +1078,18 @@ export class GpModel {
 
   // Record one comparison. chooseFirst: the first voice was chosen.
   add(first, second, choseFirst) {
-    if (first === second) throw new Error("a comparison needs two different voices");
+    validateComparison(first, second, choseFirst, this.space.n);
+    this._append(first, second, choseFirst);
+  }
+
+  _record(first, second, choseFirst) {
     this.first.push(first);
     this.second.push(second);
     this.y.push(choseFirst ? 1.0 : -1.0);
+  }
+
+  _append(first, second, choseFirst) {
+    this._record(first, second, choseFirst);
     if (REFIT_AT.has(this.y.length)) {
       this.refit();
       return;
@@ -811,100 +1121,134 @@ export class GpModel {
     }
   }
 
-  // Score every candidate by Laplace evidence, keep the best (Model._refit_options).
+  // Score the full grid (Model._refit_options). Even with EP, the Laplace warm-start
+  // chain follows Python: it determines the fallback scores and the selected posterior.
   refit() {
     const T = this.y.length;
     const y = Float64Array.from(this.y);
-    const clock = () => globalThis.performance?.now() ?? Date.now();
-    const timing = { kernel: 0, mode: 0, evidence: 0, posterior: 0 };
-    let tick = clock();
+    const timing = { kernel: 0, mode: 0, evidence: 0, posterior: 0, epBasis: 0, epSites: 0, epRebuild: 0 };
+    let tick = gpClock();
     const lap = name => {
-      const now = clock();
+      const now = gpClock();
       timing[name] += now - tick;
       tick = now;
     };
     const data = new CompareData(this.space, this.first, this.second);
     const candidates = [];
+    const workspace = modeWorkspace(T);
+    const Kg = new Float64Array(T * T);
+    const start = new Float64Array(T);
     let warm = null;
     let warmScale = 1.0;
     let geometryKey = null;
-    let unitKg = null;
+    let scale2 = 0;
+    let unitKg;
+    let basis;
+    let epBuffers;
     for (const hyper of this.refitCandidates()) {
       const geometry = JSON.stringify([hyper.length, hyper.linear, hyper.nugget]);
       if (geometry !== geometryKey) {
         geometryKey = geometry;
         unitKg = data.unitDifferences(GpSpace.weights(hyper));
+        scale2 = 0;
+        basis = null;
+        if (this.evidence === "ep") {
+          lap("kernel");
+          try {
+            basis = epBasis(unitKg, T);
+          } catch (error) {
+            if (!(error instanceof LinAlgError)) throw error;
+          }
+          lap("epBasis");
+          if (basis && epBuffers?.rank !== basis.rank) {
+            epBuffers = { rank: basis.rank, workspace: epWorkspace(T, basis.rank) };
+          }
+        }
       }
-      const scale2 = hyper.scale ** 2;
-      const Kg = unitKg.map(value => scale2 * value);
-      let start = null;
+      if (hyper.scale ** 2 !== scale2) {
+        scale2 = hyper.scale ** 2;
+        for (let i = 0; i < Kg.length; i++) Kg[i] = unitKg[i] * scale2;
+      }
       if (warm) {
         const factor = (warmScale / hyper.scale) ** 2;
-        start = warm.map(value => value * factor);
+        for (let i = 0; i < T; i++) start[i] = warm[i] * factor;
       }
       lap("kernel");
-      const fit = fitMode(Kg, y, start, hyper.lapse, true);
+      const fit = fitMode(Kg, y, warm ? start : null, hyper.lapse, true, 80, workspace);
       lap("mode");
-      let { evidence, fellBack } = evidenceAtMode(Kg, fit, this.evidence);
-      lap("evidence");
-      if (fellBack) {
-        // Fisher evidence is biased toward high lapse and scale; rank it last.
-        this.evidenceFallbacks += 1;
-        evidence -= FALLBACK_PENALTY;
+      let ep = null;
+      if (basis) {
+        try {
+          ep = fitEp(basis, y, hyper.lapse, { scale: hyper.scale, timing, workspace: epBuffers.workspace });
+        } catch (error) {
+          if (!(error instanceof LinAlgError)) throw error;
+        }
       }
       warm = fit.a;
       warmScale = hyper.scale;
-      candidates.push({ hyper, evidence, fellBack, mode: fit.a });
+      candidates.push({ hyper, fit, ep, rank: basis?.rank, retried: false, ...refitScore(Kg, fit, this.evidence, ep) });
+      lap("evidence");
     }
-    // Extension point (BMA): keep up to bma_max distinct geometries with softmax weight above
-    // bma_min and publish a mixture posterior. argmax keeps the first best (Python's stable sort).
-    let best = candidates[0];
-    for (const candidate of candidates) if (candidate.evidence > best.evidence) best = candidate;
+
+    // Python scores the 80-step result and continues that mode for the published posterior.
+    // Retry competitive capped fits in JS before committing to the winner. Keep the first
+    // pass's warm-start chain and compare on the original grid order for exact ties.
+    const select = () => candidates.reduce((best, c) => c.evidence > best.evidence ? c : best);
+    let best = select();
+    for (;;) {
+      const candidate = candidates.find(c => !c.fit.converged && !c.retried && c.evidence >= best.evidence - 1e-3);
+      if (!candidate) break;
+      const unit = data.unitDifferences(GpSpace.weights(candidate.hyper));
+      for (let i = 0; i < Kg.length; i++) Kg[i] = unit[i] * candidate.hyper.scale ** 2;
+      lap("kernel");
+      candidate.fit = retryMode(Kg, y, candidate.fit, candidate.hyper.lapse, workspace);
+      candidate.retried = true;
+      lap("mode");
+      Object.assign(candidate, refitScore(Kg, candidate.fit, this.evidence, candidate.ep));
+      lap("evidence");
+      best = select();
+    }
+    this.evidenceFallbacks += candidates.filter(c => c.fellBack).length;
     this._lapseNow = best.hyper.lapse;
     this._setHyper(best.hyper);
-    tick = clock();
-    this._rebuild(best.mode);
+    this._rebuild(best.fit.a, this.evidence === "ep" ? best.evidence : undefined);
     lap("posterior");
     this.lastRefit = {
       T, chosen: best.hyper, timing,
-      candidates: candidates.map(({ hyper, evidence, fellBack }) => ({ hyper, evidence, fellBack })),
+      candidates: candidates.map(({ hyper, evidence, fellBack, method, fit, ep, rank, retried }) => ({
+        hyper, evidence, fellBack, method, converged: fit.converged, residual: fit.residual, retried,
+        ...(this.evidence === "ep" && { epConverged: ep?.converged ?? false, epSweeps: ep?.sweeps ?? 0, rank }),
+      })),
     };
   }
 
   // KA for every comparison under the current setting, then the posterior at `warm`
   // (Model._set_members).
-  _rebuild(warm) {
+  _rebuild(warm, refitEvidence) {
     const T = this.y.length;
     this._capacity = 0;
     this._ensureCapacity(T, false);
     const cache = new Map();
     for (let t = 0; t < T; t++) this._setColumn(t, this.first[t], this.second[t], cache);
-    this.posterior = this._posterior(warm, this.evidence);
+    this.posterior = this._posterior(warm, refitEvidence === undefined ? this.evidence : "fisher");
+    if (refitEvidence !== undefined) this.posterior.evidence = refitEvidence;
     if (this.posterior.fellBack) this.evidenceFallbacks += 1;
   }
 
-  // Rebuild the state for a list of comparisons quickly: replay the refit at the last refit
-  // point, then fit the posterior once at the end. The hyperparameters equal a one-by-one replay;
-  // the posterior agrees to the mode solver's tolerance. evidenceFallbacks counts only what ran.
+  // A grid refit starts an independent warm-start chain. Skip the intervening ordinary
+  // updates before the last refit, but retain earlier refits for the fallback count.
+  // After the last refit, follow every warm start in order (lapsed fits can be multimodal).
   restore(comparisons) {
-    if (this.y.length) throw new Error("restore needs a model with no comparisons yet");
+    if (this.T) throw new Error("restore needs a model with no comparisons yet");
+    validateComparisons(comparisons, this.space.n);
     const total = comparisons.length;
     let last = 0;
     for (const at of REFIT_AT) if (at <= total && at > last) last = at;
-    for (const [i, [first, second, choseFirst]] of comparisons.entries()) {
-      if (first === second) throw new Error("a comparison needs two different voices");
-      this.first.push(first);
-      this.second.push(second);
-      this.y.push(choseFirst ? 1.0 : -1.0);
-      if (i + 1 === last) this.refit();
+    for (let i = 0; i < last; i++) {
+      this._record(...comparisons[i]);
+      if (REFIT_AT.has(i + 1)) this.refit();
     }
-    if (total === last) return this;
-    const warm = this.posterior.a;
-    this._capacity = 0;
-    this._ensureCapacity(total, false);
-    const cache = new Map();
-    for (let t = 0; t < total; t++) this._setColumn(t, this.first[t], this.second[t], cache);
-    this.posterior = this._posterior(warm, "fisher");
+    for (let i = last; i < total; i++) this._append(...comparisons[i]);
     return this;
   }
 }
