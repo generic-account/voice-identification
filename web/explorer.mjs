@@ -34,9 +34,17 @@ function loadView(axes) {
   }
 }
 
-export function createExplorer(data, { play }) {
+export function createExplorer(data, { play, staticClips = null }) {
   const axes = new Map(data.axes.map((axis, index) => [axis.id, { ...axis, index }]));
   const voices = new Map(data.voices.map(voice => [voice.id, voice]));
+  const staticPreviews = new Map();
+  for (const clip of staticClips ?? []) {
+    const key = `${clip.voice}/${clip.task}`;
+    const voice = voices.get(clip.voice.replace(/^clac:/, ""));
+    if (!staticPreviews.has(key) || clip.sentence === voice?.clips[clip.task]?.sentence) {
+      staticPreviews.set(key, clip);
+    }
+  }
   const state = loadView(axes);
   let scores = new Map();
 
@@ -69,6 +77,7 @@ export function createExplorer(data, { play }) {
   }
 
   function clipFor(voice) {
+    if (staticClips) return staticPreviews.get(`clac:${voice.id}/${state.passage}`);
     const clip = voice.clips[state.passage];
     return clip && { url: `audio/${state.passage}/${voice.id}.wav?start=${clip.start}&end=${clip.end}` };
   }
@@ -122,14 +131,17 @@ export function createExplorer(data, { play }) {
     }
     const near = neighbors(points, voice.id);
     scatter.select(voice.id, near.map(entry => entry.point.id));
-    const clip = voice.clips[state.passage];
+    const clip = staticClips ? clipFor(voice) : voice.clips[state.passage];
     const head = el("div", undefined, "voice-head");
     const text = el("div");
     text.append(el("strong", voiceName(voice.id)));
     if (clip?.sentence) text.append(el("small", data.sentences[state.passage][clip.sentence]));
-    const full = clip && { url: `audio/${state.passage}/${voice.id}.wav` };
     const controls = el("div", undefined, "voice-controls");
-    controls.append(playButton(voice), playButton(voice, "Full reading", full));
+    controls.append(playButton(voice));
+    if (!staticClips) {
+      const full = clip && { url: `audio/${state.passage}/${voice.id}.wav` };
+      controls.append(playButton(voice, "Full reading", full));
+    }
     head.append(text, controls);
     detail.append(head, el("h3", "Nearest on these axes"));
     const list = el("ol", undefined, "ranked");

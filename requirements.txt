@@ -2,4 +2,5 @@ av==16.1.0
 faster-whisper==1.2.1
 openpyxl==3.1.5
 pypdf==6.6.2
+soundfile==0.14.0
 praat-parselmouth==0.4.7

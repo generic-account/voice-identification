@@ -89,6 +89,16 @@ AUDIO = re.compile(r"/audio/(grandfather|rainbow)/(spk\d+)\.wav")
 MAX_CLIP_SECONDS = 120
 
 
+def read_clip_frames(source, start, end):
+    rate = source.getframerate()
+    first = max(0, round(start * rate))
+    last = min(source.getnframes(), round(end * rate)) if end is not None else source.getnframes()
+    if last <= first:
+        raise ValueError("empty clip")
+    source.setpos(first)
+    return source.readframes(last - first)
+
+
 class Archive:
     """One shared handle on the CLAC ZIP; recordings are sliced from it on request."""
 
@@ -103,13 +113,7 @@ class Archive:
                 self.archive = ZipFile(self.path)
             data = self.archive.read(f"CLAC-Dataset/{task}/{speaker}.wav")
         with wave.open(BytesIO(data)) as source:
-            rate = source.getframerate()
-            first = max(0, round(start * rate))
-            last = min(source.getnframes(), round(end * rate)) if end is not None else source.getnframes()
-            if last <= first:
-                raise ValueError("empty clip")
-            source.setpos(first)
-            frames = source.readframes(last - first)
+            frames = read_clip_frames(source, start, end)
             output = BytesIO()
             with wave.open(output, "wb") as clip:
                 clip.setparams(source.getparams())

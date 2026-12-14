@@ -18,6 +18,7 @@ let features = {};
 let pair = null;
 let playback = null;
 let storageUnavailable = false;
+let staticSite = null;
 const emptySession = () => ({
   schema_version: 1, seed: crypto.randomUUID(), playlist: "mixed",
   votes: [], bookmarks: [], accent_exclusions: [],
@@ -53,7 +54,7 @@ function showStatus(message = "") {
     .filter(Boolean).join(" ");
 }
 
-// The local server keeps a backup copy. On a static host the request fails quietly.
+// The local server keeps a backup copy.
 function backup() {
   fetch("session", {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(session),
@@ -81,7 +82,7 @@ function persist() {
   } catch {
     storageUnavailable = true;
   }
-  backup();
+  if (staticSite === false) backup();
 }
 
 function stopPlayback() {
@@ -212,7 +213,7 @@ async function loadExplorer() {
   if (!response.ok) throw new Error(`Explorer request failed (${response.status})`);
   const data = await response.json();
   if (data.schema_version !== 1) throw new Error("Invalid explorer data");
-  explorer = createExplorer(data, { play });
+  explorer = createExplorer(data, { play, staticClips: staticSite ? clips : null });
   byId("explorer").hidden = false;
   return data;
 }
@@ -414,6 +415,8 @@ try {
   if (!response.ok) throw new Error("Catalog request failed");
   const catalog = await response.json();
   if (catalog.schema_version !== 1 || !Array.isArray(catalog.clips)) throw new Error("Invalid catalog");
+  staticSite = catalog.static === true;
+  if (staticSite) navigator.storage?.persist?.().catch(() => {});
   clips = catalog.clips;
   features = catalog.features ?? {};
   if (shared) {
@@ -426,7 +429,7 @@ try {
     renderShortlist(clips, features, shared.starred, play, "shared-starred-list");
   } else {
     gpReady = startGp();
-    await restoreBackup();
+    if (!staticSite) await restoreBackup();
     modelRevision += 1;
     task.disabled = false;
     persist();

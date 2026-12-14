@@ -1,0 +1,64 @@
+name: Deploy listener to GitHub Pages
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'web/**'
+      - '.github/workflows/pages.yml'
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/configure-pages@v6
+      - name: Download release data and overlay the current site
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          bundle="$RUNNER_TEMP/site.tar.gz"
+          site="$RUNNER_TEMP/site"
+          gh release download site-data --pattern site.tar.gz --output "$bundle"
+          mkdir "$site"
+          tar -xzf "$bundle" -C "$site" audio catalog.json explorer.json manifest.json
+          python3 - "$site" <<'PY'
+          from hashlib import file_digest
+          import json
+          from pathlib import Path
+          import sys
+
+          site = Path(sys.argv[1])
+          manifest = json.loads((site / "manifest.json").read_bytes())
+          if manifest["sample"]:
+              sys.exit("The site-data release contains a sample build. Upload the full build.")
+          for name, expected in manifest["files"].items():
+              path = site / name
+              with path.open("rb") as stream:
+                  digest = file_digest(stream, "sha256").hexdigest()
+              if path.stat().st_size != expected["size"] or digest != expected["sha256"]:
+                  sys.exit(f"Release data failed verification: {name}")
+          PY
+          cp -a web/. "$site/"
+          touch "$site/.nojekyll"
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: ${{ runner.temp }}/site
+          include-hidden-files: true
+      - uses: actions/deploy-pages@v5
+        id: deployment
