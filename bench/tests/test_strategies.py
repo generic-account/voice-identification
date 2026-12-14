@@ -10,9 +10,10 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 
-from bench.model import MODEL_LAPSE, Kernels, Model
+from bench.model import MODEL_LAPSE, Kernels, MixturePosterior, Model
 from bench.strategies import (BALD_C, KNOBS, MIN_GROUP, STRATEGIES, Selector, Strategy, bald, bald_bound,
-                              binary_entropy, information, load_strategies, rules_used, value_groups)
+                              binary_entropy, information, load_strategies, membership_information,
+                              rules_used, value_groups)
 from scipy.special import ndtr
 
 NEW_RULES = {
@@ -21,6 +22,7 @@ NEW_RULES = {
     "thompson-vs-best": [{}, {"k": 3}, {"k": 5, "temperature": 0.5}],
     "maxinfo": [{}, {"draws": 16, "candidates": 6, "condition": "value"}, {"condition": "value"},
                 {"condition": "cluster", "radius": 0.5, "draws": 24, "candidates": 8}],
+    "topk-info": [{"k": 3, "draws": 16, "candidates": 6}, {"k": 20, "draws": 24}],
     "ucb": [{}, {"beta": 0}, {"beta": 3.5}],
     "maxvar": [{}, {"top_fraction": 0.3}, {"top_fraction": 0.05, "beta": 0}],
     "modes": [{}, {"draws": 16, "radius": 0.2, "recent": 0}, {"radius": 2.0, "recent": 30, "beta": 0}],
@@ -191,6 +193,86 @@ class NewRulesTest(unittest.TestCase):
     def test_modes_needs_points(self):
         with self.assertRaisesRegex(ValueError, "points"):
             Selector(strategy_for("modes", {}), 40, np.random.default_rng(0))
+
+
+class TopKInfoTest(unittest.TestCase):
+    class ToyPosterior:
+        # Only voice 1 moves above and below the shortlist boundary. The large variations
+        # of voice 4 never change who makes the top k and are independent of voice 1.
+        draws = np.array([[2, change, 0, -2, distractor]
+                          for change in (-1, 1) for distractor in (-3, -15)])
+        mean = draws.mean(axis=0)
+        lapse = 0.12
+
+        def sample_many(self, rng, prior_root, count):
+            return self.draws, np.full(count, self.lapse)
+
+    class ToyModel:
+        def prior_root(self):
+            return None
+
+    def setUp(self):
+        self.model = self.ToyModel()
+        self.model.posterior = self.ToyPosterior()
+
+    def selector(self, epsilon=0, candidates=5):
+        strategy = strategy_for("topk-info", {"k": 2, "draws": 4, "candidates": candidates}, epsilon)
+        return Selector(strategy, 5, np.random.default_rng(4))
+
+    def test_pair_involves_the_voice_that_crosses_the_top_k_boundary(self):
+        selector = self.selector()
+        pair = selector.next_pair(self.model, 0)
+        self.assertEqual(set(pair), {1, 2})
+        selector.record(*pair)
+        self.assertIn(1, selector.next_pair(self.model, 1))
+        self.assertEqual(len(selector.history), 1)
+
+    def test_blocked_voices_are_excluded_during_scoring_and_exploration(self):
+        for epsilon in (0, 1):
+            with self.subTest(epsilon=epsilon):
+                selector = self.selector(epsilon, candidates=2)
+                selector.block(1)
+                selector.block(2)
+                self.assertFalse(selector.seen.any())
+                for trial in range(3):
+                    i, j = selector.next_pair(self.model, trial)
+                    self.assertEqual(len({i, j} & {1, 2}), 0)
+                    self.assertFalse(selector.was_asked(i, j))
+                    selector.record(i, j)
+                self.assertIsNone(selector.next_pair(self.model, 3))
+
+    def test_score_matches_reweighting_membership_by_each_answer(self):
+        likelihood = np.array([[0.8, 0.0, 0.1], [0.6, 0.0, 0.4], [0.3, 0.0, 0.8], [0.2, 0.0, 0.3]])
+        membership = np.array([[True, True], [True, False], [False, True], [False, True]])
+        prior = binary_entropy(membership.mean(axis=0)).sum()
+        expected = np.full(likelihood.shape[1], prior)
+        for i, probability in enumerate(likelihood.T):
+            for weights in (probability, 1 - probability):
+                if weights.sum():
+                    after = np.average(membership, axis=0, weights=weights)
+                    expected[i] -= weights.mean() * binary_entropy(after).sum()
+        np.testing.assert_allclose(membership_information(likelihood, membership.T, membership.sum(axis=0)),
+                                   expected, atol=1e-14)
+
+    def test_batched_draws_match_single_draws_and_keep_component_lapses(self):
+        models = [Model(Kernels(make_points(10)), "gp", lapse=lapse) for lapse in (0.04, 0.25)]
+        for model in models:
+            model.add(0, 1, True)
+            posterior, root = model.posterior, model.prior_root()
+            rng = np.random.default_rng(3)
+            expected = [posterior.sample(rng, root) for _ in range(8)]
+            draws, lapses = posterior.sample_many(np.random.default_rng(3), root, 8)
+            np.testing.assert_allclose(draws, expected, atol=1e-14)
+            np.testing.assert_array_equal(lapses, np.full(8, model.lapse))
+        posterior = MixturePosterior([m.posterior for m in models], [0.3, 0.7])
+        roots = [m.prior_root() for m in models]
+        rng = np.random.default_rng(5)
+        members = rng.choice(2, size=12, p=posterior.weights)
+        draws, lapses = posterior.sample_many(np.random.default_rng(5), roots, 12)
+        np.testing.assert_array_equal(lapses, posterior.component_lapses[members])
+        for i, model in enumerate(models):
+            expected = [model.posterior.sample(rng, roots[i]) for _ in range((members == i).sum())]
+            np.testing.assert_allclose(draws[members == i], expected, atol=1e-14)
 
 
 class EpsilonTest(unittest.TestCase):

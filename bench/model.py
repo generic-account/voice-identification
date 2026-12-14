@@ -516,10 +516,22 @@ class Posterior:
         f0 = prior_root @ rng.normal(size=len(self.K))
         if len(self.a) == 0:
             return f0
-        z = rng.normal(size=len(self.a))
-        rhs = self.root * (f0[self.first] - f0[self.second]) + z
-        correction = self.KA @ (self.root * cho_solve((self.L, True), rhs))
-        return self.mean + f0 - correction
+        return self._condition_draws(f0, rng.normal(size=len(self.a)))
+
+    def _condition_draws(self, f0, noise):
+        root = self.root if f0.ndim == 1 else self.root[:, None]
+        mean = self.mean if f0.ndim == 1 else self.mean[:, None]
+        rhs = root * (f0[self.first] - f0[self.second]) + noise
+        correction = self.KA @ (root * cho_solve((self.L, True), rhs))
+        return mean + f0 - correction
+
+    def sample_many(self, rng, prior_root, count):
+        """Joint draws as count x voices, with the choice lapse of each draw."""
+        n = len(self.K)
+        noise = rng.normal(size=(count, n + len(self.a))).T
+        f0 = prior_root @ noise[:n]
+        f = self._condition_draws(f0, noise[n:]) if len(self.a) else f0
+        return f.T, np.full(count, self.lapse)
 
 
 def _pair_variance(covariance, first, second):
@@ -573,6 +585,15 @@ class MixturePosterior:
         """Pick a member by weight, then draw from it. prior_root: one root per member."""
         member = rng.choice(len(self.parts), p=self.weights)
         return self.parts[member].sample(rng, prior_root[member])
+
+    def sample_many(self, rng, prior_root, count):
+        """Draw a member per row and retain its lapse for the choice likelihood."""
+        members = rng.choice(len(self.parts), size=count, p=self.weights)
+        draws = np.empty((count, len(self.mean)))
+        for member in np.unique(members):
+            rows = np.flatnonzero(members == member)
+            draws[rows], _ = self.parts[member].sample_many(rng, prior_root[member], len(rows))
+        return draws, self.component_lapses[members]
 
 
 class _Member:

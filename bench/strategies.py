@@ -2,8 +2,8 @@
 
 Rules only use the posterior interface: `mean`, `covariance()`, `pair_variance(first, second)`,
 `choice_probability(first, second)`, `sample(rng, prior_root)` and `model.prior_root()`, plus an
-optional `lapse` on the posterior or the model. A posterior may be a mixture, so no rule reaches
-into the Laplace internals.
+optional `lapse` and batched `sample_many(rng, prior_root, count)`. A posterior may be a mixture,
+so no rule reaches into the Laplace internals.
 
 BALD and EUBO score every possible pair of the 857 voices (about 367,000) each trial, with an
 exact bound that skips pairs that cannot win. A share of exploration pairs (epsilon) guards
@@ -21,6 +21,7 @@ from pathlib import Path
 
 import numpy as np
 
+from scipy.sparse import csr_matrix
 from scipy.special import entr, ndtr
 
 from . import model as model_module
@@ -28,7 +29,7 @@ from .model import MODEL_LAPSE
 
 BALD_C = np.sqrt(np.pi * np.log(2) / 2)
 PAIR_RULES = ("random", "coverage", "bald", "thompson", "eubo", "top-two-thompson",
-              "thompson-vs-best", "maxinfo", "ucb", "maxvar", "modes")
+              "thompson-vs-best", "maxinfo", "ucb", "maxvar", "modes", "topk-info")
 RULES = (*PAIR_RULES, "hybrid", "mix")
 EXPLORE = ("random", "coverage")
 CONDITIONS = ("value", "cluster")
@@ -36,6 +37,7 @@ RETRIES = 20       # posterior draws tried before a Thompson rule settles for th
 EXACT_POOL = 2000  # best_pair scores this many pairs by bound before checking the rest
 MIN_GROUP = 8      # maxinfo: fewest draws behind each value bin or area it conditions on
 POOL_BETA = 2.0    # maxinfo: optimism of the upper bound that orders voices with equal wins
+TOPK_PAIR_BATCH = 256   # limit the size of the per-voice entropy arrays
 BOUND_SLACK = 1e-3  # lapse-aware BALD bound margin: the approximation can peak just off m = 0
 DEFAULT_MODEL_FAMILIES = {"item", "ideal", "quad", "gp"}
 MODEL_FAMILIES = frozenset(getattr(model_module, "FAMILIES", None)
@@ -82,6 +84,8 @@ KNOBS = {
     # (MES-style, quantile bins of f*). radius only applies to cluster.
     "maxinfo": {"draws": Knob(64, *integer(2 * MIN_GROUP)), "candidates": Knob(32, *integer(2)),
                 "condition": Knob("cluster", *one_of(CONDITIONS)), "radius": Knob(1.0, *POSITIVE)},
+    "topk-info": {"k": Knob(10, *integer(1)), "draws": Knob(256, *integer(2)),
+                  "candidates": Knob(60, *integer(2))},
     "ucb": {"beta": Knob(2.0, *NONNEGATIVE)},
     # top_fraction: only pairs among the top share of voices by mean + beta * sd.
     "maxvar": {"top_fraction": Knob(1.0, *FRACTION), "beta": Knob(2.0, *NONNEGATIVE)},
@@ -304,6 +308,7 @@ class Selector:
         self.asked = np.zeros(len(self.pair_i), dtype=bool)
         self.seen = np.zeros(n, dtype=int)
         self.history = []
+        self.blocked = set()
 
     def pair_index(self, i, j):
         i, j = min(i, j), max(i, j)
@@ -323,12 +328,20 @@ class Selector:
         self.seen[j] += 1
         self.history.append((int(i), int(j)))
 
+    def block(self, voice):
+        """Exclude every pair with this voice without recording an exposure, as in web History."""
+        self.blocked.add(voice)
+        others = np.flatnonzero(np.arange(self.n) != voice)
+        self.asked[self.pair_indices(voice, others)] = True
+
     def epsilon_at(self, trial):
         """Exploration chance at a zero-based comparison index: epsilon * decay ** trial. The
         count starts at trial 0 and includes warmup trials, which explore like any other."""
         return self.strategy.epsilon if self.decay == 1 else self.strategy.epsilon * self.decay ** trial
 
     def next_pair(self, model, trial):
+        if self.n < 2:
+            return None
         self._model, self._root, self._covariance = model, None, None   # per-pick caches
         rule = self.strategy.rule
         for stage in self.schedule:
@@ -466,6 +479,14 @@ class Selector:
     # -- pair rules ------------------------------------------------------------------------
 
     def random_pair(self):
+        if self.blocked:
+            pairs = np.flatnonzero(~self.asked)
+            if len(pairs):
+                index = self.rng.choice(pairs)
+                return self.ordered(self.pair_i[index], self.pair_j[index])
+            return None
+        if self.asked.all():
+            return None
         while True:
             i, j = self.rng.choice(self.n, size=2, replace=False)
             if not self.was_asked(i, j):
@@ -631,6 +652,57 @@ class Selector:
         (so equal voices are not taken by index or by the mean leader)."""
         return np.lexsort((self.rng.random(self.n), -upper, -wins))[:size]
 
+    def topk_info_pair(self, model, k, draws, candidates):
+        """Choose the pair with the largest estimated drop in summed membership entropy."""
+        eligible = np.array([i for i in range(self.n) if i not in self.blocked], dtype=int)
+        if len(eligible) < 2:
+            return None
+        posterior = model.posterior
+        if hasattr(posterior, "sample_many"):
+            f, lapses = posterior.sample_many(self.rng, self.prior_root(), draws)
+            lapse = lapses[:, None]
+        else:
+            f, lapse = self.draws(model, draws), self.lapse()
+        f = f[:, eligible]
+        k = min(k, len(eligible))
+        top = np.argpartition(-f, k - 1, axis=1)[:, :k]
+        membership = np.zeros(f.shape, dtype=bool)
+        membership[np.arange(draws)[:, None], top] = True
+        counts = membership.sum(axis=0)
+
+        # Reserve a quarter of the pool for high-UCB voices even if they rarely made the top k.
+        # The rest are ranked by membership count, with UCB and a seeded draw for ties.
+        size = min(candidates, len(eligible))
+        upper = posterior.mean[eligible] + POOL_BETA * f.std(axis=0)
+        tie = self.rng.random(len(eligible))
+        members = np.lexsort((tie, -upper, -counts))[:size - size // 4]
+        remaining = np.ones(len(eligible), dtype=bool)
+        remaining[members] = False
+        by_upper = np.lexsort((tie, -upper))
+        pool = np.concatenate((members, by_upper[remaining[by_upper]][:size // 4]))
+        a, b = np.triu_indices(len(pool), 1)
+        a, b = pool[a], pool[b]
+        keep = ~self.asked[self.pair_indices(eligible[a], eligible[b])]
+        a, b = a[keep], b[keep]
+        if not len(a):
+            return None
+
+        uncertain = (counts > 0) & (counts < draws)
+        if uncertain.any():
+            # Each draw has only k members. Keep the indicator matrix sparse for the pair batches.
+            members_by_voice = csr_matrix(membership[:, uncertain].T, dtype=float)
+            uncertain_counts = counts[uncertain]
+            info = np.empty(len(a))
+            for start in range(0, len(a), TOPK_PAIR_BATCH):
+                block = slice(start, start + TOPK_PAIR_BATCH)
+                # The latent difference already has the unit-noise scale of the model's probit.
+                likelihood = lapse / 2 + (1 - lapse) * ndtr(f[:, a[block]] - f[:, b[block]])
+                info[block] = membership_information(likelihood, members_by_voice, uncertain_counts)
+            best = int(np.argmax(info))
+        else:
+            best = int(self.rng.integers(len(a)))   # all candidates have zero information
+        return eligible[a[best]], eligible[b[best]]
+
     def area_groups(self, f, mean, radius):
         """Each draw's group is the area of its winner. Areas with fewer than MIN_GROUP wins
         join the nearest larger area; None if fewer than two areas remain."""
@@ -718,6 +790,7 @@ class Selector:
         "top-two-thompson": top_two_pair,
         "thompson-vs-best": thompson_vs_best_pair,
         "maxinfo": maxinfo_pair,
+        "topk-info": topk_info_pair,
         "ucb": ucb_pair,
         "maxvar": maxvar_pair,
         "modes": modes_pair,
@@ -726,6 +799,29 @@ class Selector:
 
 def binary_entropy(p):
     return (entr(p) + entr(1 - p)) / np.log(2)
+
+
+def membership_information(likelihood, members_by_voice, counts):
+    """Sum I(answer; voice in top k) over uncertain voices, in bits for each pair.
+
+    By symmetry of mutual information this is the expected drop in summed membership entropy.
+    Condition on membership instead of the answer so even a certain answer needs no division by
+    its probability. Member columns and likelihood rows describe the same posterior draws.
+    """
+    draws = len(likelihood)
+    total = likelihood.sum(axis=0)
+    inside = members_by_voice @ likelihood
+    outside_counts = draws - counts
+
+    def weighted_entropy(sums, sizes):
+        # Use NumPy's vectorized log and keep log(0) finite before multiplying by zero.
+        p = np.clip(sums / sizes[:, None], 0, 1)
+        q = 1 - p
+        tiny = np.finfo(p.dtype).tiny
+        return sizes @ (-p * np.log2(np.maximum(p, tiny)) - q * np.log2(np.maximum(q, tiny)))
+
+    conditional = weighted_entropy(inside, counts) + weighted_entropy(total - inside, outside_counts)
+    return len(counts) * binary_entropy(total / draws) - conditional / draws
 
 
 def value_groups(f):

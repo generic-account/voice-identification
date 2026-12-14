@@ -1,0 +1,12 @@
+# Six high-memory Colab tasks, with eight single-threaded benchmark workers per task.
+# Tune reps start at 41, with 24 reps per family and SNR and 48 for multi.
+# The largest tasks have 768 sessions. The local k=20 timing reached 200 comparisons
+# in 30 s. At 3x that time per session, the largest task takes about 2.4 hours on 8 workers.
+tasks = [
+  { args = "--config bench/configs/round3-topk-tune.json --seed-set tune --reps 24 --first-rep 41 --budget 200 --snr 0 1 2 3 --workers 8 --families null monotone" },
+  { args = "--config bench/configs/round3-topk-tune.json --seed-set tune --reps 24 --first-rep 41 --budget 200 --snr 0 1 2 3 --workers 8 --families threshold peak" },
+  { args = "--config bench/configs/round3-topk-tune.json --seed-set tune --reps 24 --first-rep 41 --budget 200 --snr 0 1 2 3 --workers 8 --families multi --family-reps multi=2" },
+  { args = "--config bench/configs/round3-topk-tune.json --seed-set tune --reps 24 --first-rep 41 --budget 200 --snr 0 1 2 3 --workers 8 --families ridge interaction" },
+  { args = "--config bench/configs/round3-topk-tune.json --seed-set tune --reps 24 --first-rep 41 --budget 200 --snr 0 1 2 3 --workers 8 --families offpca idiosyncratic" },
+  { args = "--config bench/configs/round3-topk-tune.json --seed-set tune --reps 24 --first-rep 41 --budget 200 --snr 0 1 2 3 --workers 8 --families shared" },
+]
