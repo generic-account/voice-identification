@@ -96,6 +96,15 @@ def main():
         if a + b:
             print(f"  {name}: A {a}, B {b} (A share {a / (a + b):.2f}, p={binomtest(a, a + b).pvalue:.3f})")
 
+    repeats = [(v, votes[v["repeat_of"]]) for v in votes if isinstance(v.get("repeat_of"), int)]
+    if repeats:
+        # Compare the voice picked each time; the sides were swapped, so the letters differ.
+        picked = lambda vote: vote[vote["answer"]]["voice"]
+        decisive = [(r, o) for r, o in repeats if r["answer"] in ("a", "b")]
+        same = sum(picked(r) == picked(o) for r, o in decisive)
+        decisive = len(decisive)
+        print(f"  repeats: {len(repeats)}; same choice {same}/{decisive} decisive repeats")
+
     def column_indices(predicate):
         return [i for i, axis in enumerate(axes) if predicate(axis)]
 

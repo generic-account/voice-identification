@@ -42,6 +42,9 @@ her along one or two axes.
   voices.
   - Axes are switchable between 10 PCA components and 88 raw acoustic measurements, for either passage.
   - Pan and zoom like a map; points are colored by ranking score.
+  - Pairs: sides are randomized per trial (the rules put the model's favourite first). From vote 20 on,
+    about 1 trial in 20 replays an earlier A/B vote with sides swapped, saved with `repeat_of`, to
+    measure consistency (`scripts/analyze_owner_votes.py`). Static clips are loudness-normalized.
   - Clicking a voice plays it and lists its 8 nearest neighbors. "Nearest by" picks the
     distance (`web/neighbors.mjs`): the two visible axes (scaled by spread), all 10 PCs, or all
     components of one speaker embedding (plain Euclidean).

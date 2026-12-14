@@ -21,7 +21,8 @@ directory with `--output` if the source WAVs have changed under the same clip ID
 `--sample-voices 30` to preview a smaller site under `data/site-sample/`.
 
 The bundle contains the static pages, catalog, explorer data, and 64 kbps mono MP3 sentence
-excerpts. `manifest.json` records the byte size and SHA-256 of the catalog, explorer data, and
+excerpts. Every excerpt is normalized to -20 LUFS (ITU-R BS.1770 gating) with a -1 dBFS peak
+ceiling, so recording level does not sway choices; changing these settings re-encodes all clips. `manifest.json` records the byte size and SHA-256 of the catalog, explorer data, and
 every MP3. The workflow checks these before deployment. Explorer playback on Pages uses the
 published sentence excerpts.
 

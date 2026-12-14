@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { clipsForPair, prepareTrial } from "../web/gp-listener.mjs";
+import { clipsForPair, prepareTrial, repeatPair } from "../web/gp-listener.mjs";
 import { rankPosterior } from "../web/preferences.mjs";
 
 const ids = ["a", "b", "c", "d", "e", "f", "g", "h"];
@@ -44,9 +44,11 @@ test("mixed uses the other task first and falls back when it has no eligible sen
     "grandfather");
 });
 
-test("clip choice resumes deterministically, avoids heard clips, and preserves voice order", () => {
+test("clip choice resumes deterministically, avoids heard clips, and randomizes sides", () => {
   const trial = prepareTrial(clips, pool, [vote("skip", b1, a1)], "grandfather", "session");
-  assert.deepEqual(clipsForPair(trial, [1, 0]), { a: b2, b: a2 });
+  const chosen = clipsForPair(trial, [1, 0]);
+  assert.deepEqual(new Set([chosen.a, chosen.b]), new Set([a2, b2]));
+  assert.deepEqual(clipsForPair(trial, [0, 1]), chosen, "the side does not follow the rule's order");
   assert.equal(clipsForPair(trial, [0, 3]), null);
   assert.equal(clipsForPair(trial, [0, 2]), null);
 
@@ -63,4 +65,38 @@ test("posterior ranks only eligible, compared voices with scores and keeps their
     { voice: "clac:b", wins: 0, losses: 1, score: 1, rank: 1 },
     { voice: "clac:a", wins: 1, losses: 0, score: -1, rank: 2 },
   ]);
+});
+
+test("sides are roughly balanced across trials", () => {
+  let first = 0;
+  for (let n = 0; n < 400; n++) {
+    const trial = { ...prepareTrial(clips, pool, [], "grandfather", "session"), seed: `s:${n}` };
+    if (clipsForPair(trial, [0, 1]).a.voice === "clac:a") first += 1;
+  }
+  assert.ok(first > 160 && first < 240, `voice a first ${first}/400`);
+});
+
+test("repeats replay an earlier decisive vote with swapped sides, once, after the warmup", () => {
+  const filler = n => Array.from({ length: n }, () => vote("skip", a2, b2));
+  const decisive = vote("a", a1, b1);
+  const find = (votes, options) => {
+    for (let s = 0; s < 400; s++) {
+      const result = repeatPair(clips, votes, "grandfather", `seed${s}`, [], options);
+      if (result) return result;
+    }
+    return null;
+  };
+  assert.equal(find(filler(19).concat()), null, "no repeats before the warmup");
+  const votes = [decisive, ...filler(25)];
+  const repeat = find(votes);
+  assert.deepEqual(repeat, { a: b1, b: a1, repeatOf: 0 });
+  assert.equal(find(votes, { gap: 30 }), null, "only votes at least gap back");
+  assert.equal(find([...votes, { ...vote("b", b1, a1), repeat_of: 0 }]), null, "each vote is repeated once");
+  assert.equal(find(votes.map(v => ({ ...v, task: "rainbow" }))), null, "only the current task");
+  for (let s = 0; s < 400; s++) {
+    assert.equal(repeatPair(clips, votes, "grandfather", `seed${s}`, [{ voice: "clac:b" }]), null);
+  }
+  let fired = 0;
+  for (let s = 0; s < 2000; s++) fired += Boolean(repeatPair(clips, votes, "grandfather", `x${s}`));
+  assert.ok(fired > 60 && fired < 140, `about 1 in 20, got ${fired}/2000`);
 });

@@ -25,10 +25,65 @@ else:
 
 
 PAGES_SIZE_LIMIT = 1_000_000_000
+# Every clip plays at the same integrated loudness (ITU-R BS.1770), so recording level does not
+# sway choices. A peak ceiling keeps the gain from clipping; quieter-than-target clips with high
+# peaks stay a little below the target rather than distort.
+LOUDNESS = {"target_lufs": -20.0, "peak_ceiling_dbfs": -1.0, "method": "BS.1770 gated, 400 ms blocks"}
 archive = None
 
 
-def static_catalog(server_catalog, prepared, output):
+def biquad(kind, fc, q, rate, gain_db=0.0):
+    from math import cos, pi, sin, sqrt
+
+    w = 2 * pi * fc / rate
+    alpha = sin(w) / (2 * q)
+    if kind == "high_shelf":
+        a = 10 ** (gain_db / 40)
+        b = [a * ((a + 1) + (a - 1) * cos(w) + 2 * sqrt(a) * alpha), -2 * a * ((a - 1) + (a + 1) * cos(w)),
+             a * ((a + 1) + (a - 1) * cos(w) - 2 * sqrt(a) * alpha)]
+        den = [(a + 1) - (a - 1) * cos(w) + 2 * sqrt(a) * alpha, 2 * ((a - 1) - (a + 1) * cos(w)),
+               (a + 1) - (a - 1) * cos(w) - 2 * sqrt(a) * alpha]
+    else:
+        b = [(1 + cos(w)) / 2, -(1 + cos(w)), (1 + cos(w)) / 2]
+        den = [1 + alpha, -2 * cos(w), 1 - alpha]
+    return [v / den[0] for v in b], [v / den[0] for v in den]
+
+
+def loudness_lufs(audio, rate):
+    """Integrated loudness of a mono float signal in LUFS (BS.1770-4 gating)."""
+    import numpy as np
+    from scipy.signal import lfilter
+
+    weighted = lfilter(*biquad("high_shelf", 1681.974450955533, 0.7071752369554196, rate, 3.999843853973347), audio)
+    weighted = lfilter(*biquad("high_pass", 38.13547087602444, 0.5003270373238773, rate), weighted)
+    size, step = round(0.4 * rate), round(0.1 * rate)
+    if len(weighted) < size:
+        powers = np.array([np.mean(weighted ** 2)])
+    else:
+        starts = range(0, len(weighted) - size + 1, step)
+        powers = np.array([np.mean(weighted[i:i + size] ** 2) for i in starts])
+    level = lambda power: -0.691 + 10 * np.log10(np.maximum(power, 1e-12))
+    gated = powers[level(powers) > -70]
+    if not len(gated):
+        return float(level(powers.mean()))
+    gated = gated[level(gated) > level(gated.mean()) - 10]
+    return float(level(gated.mean()))
+
+
+def normalize_frames(frames, rate):
+    """16-bit mono PCM bytes in, gain-adjusted int16 samples and the applied gain (dB) out."""
+    import numpy as np
+
+    audio = np.frombuffer(frames, dtype="<i2").astype(np.float64) / 32768
+    gain = LOUDNESS["target_lufs"] - loudness_lufs(audio, rate)
+    peak = np.abs(audio).max()
+    if peak > 0:
+        gain = min(gain, LOUDNESS["peak_ceiling_dbfs"] - 20 * np.log10(peak))
+    scaled = np.clip(np.round(audio * 10 ** (gain / 20) * 32768), -32768, 32767).astype(np.int16)
+    return scaled, float(gain)
+
+
+def static_catalog(server_catalog, prepared, output, reuse=True):
     """Replace audio URLs and group the encoding work by source recording."""
     clips = []
     jobs = defaultdict(list)
@@ -39,7 +94,7 @@ def static_catalog(server_catalog, prepared, output):
         url = f"audio/{match[1]}.mp3"
         clips.append({**clip, "url": url})
         destination = output / url
-        if destination.is_file() and destination.stat().st_size > 0:
+        if reuse and destination.is_file() and destination.stat().st_size > 0:
             continue
 
         original = urlsplit(clip["url"])
@@ -81,7 +136,7 @@ def encode_mp3(path, frames, rate):
     staging = path.with_suffix(".mp3.part")
     with soundfile.SoundFile(staging, "w", rate, 1, format="MP3", subtype="MPEG_LAYER_III",
                              bitrate_mode="CONSTANT", compression_level=compression) as mp3:
-        mp3.buffer_write(frames, dtype="int16")
+        mp3.write(frames)
     staging.replace(path)
 
 
@@ -91,9 +146,13 @@ def encode_recording(job):
     with wave.open(wav) as recording:
         if recording.getnchannels() != 1 or recording.getsampwidth() != 2:
             raise ValueError(f"Expected 16-bit mono PCM in {source}")
+        gains = []
         for path, start, end in clips:
-            encode_mp3(path, read_clip_frames(recording, start, end), recording.getframerate())
-    return len(clips)
+            rate = recording.getframerate()
+            samples, gain = normalize_frames(read_clip_frames(recording, start, end), rate)
+            encode_mp3(path, samples, rate)
+            gains.append(gain)
+    return gains
 
 
 def write_json(path, data):
@@ -124,7 +183,10 @@ def build(data, output, bundle, workers, sample_voices=None, explorer=None):
         server_catalog["features"] = {v: f for v, f in server_catalog["features"].items() if v in voices}
     explorer_data = explorer.read_bytes()
 
-    static, jobs = static_catalog(server_catalog, prepared, output)
+    # MP3s from a build with other loudness settings are re-encoded, not reused.
+    marker = output / "audio-loudness.json"
+    reuse = marker.is_file() and json.loads(marker.read_text()) == LOUDNESS
+    static, jobs = static_catalog(server_catalog, prepared, output, reuse)
     if not static["clips"]:
         raise ValueError("The server catalog has no clips")
     if jobs:
@@ -136,12 +198,19 @@ def build(data, output, bundle, workers, sample_voices=None, explorer=None):
         with ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("spawn"),
                                  initializer=open_archive, initargs=(data / "CLAC-Dataset.zip",)) as pool:
             done = 0
-            for count in pool.map(encode_recording, jobs.items()):
+            gains = []
+            for clip_gains in pool.map(encode_recording, jobs.items()):
+                count = len(clip_gains)
+                gains.extend(clip_gains)
                 done += count
                 if done // 1000 != (done - count) // 1000:
                     print(f"Encoded {done:,}/{pending:,} clips", flush=True)
         elapsed = perf_counter() - started
         print(f"Encoded {done:,} clips in {elapsed:.1f}s ({elapsed / done:.4f}s per clip)", flush=True)
+        gains = sorted(gains)
+        print(f"Gain applied (dB): min {gains[0]:+.1f}, median {gains[len(gains) // 2]:+.1f}, "
+              f"max {gains[-1]:+.1f}", flush=True)
+    write_json(marker, LOUDNESS)
 
     if sample_voices is not None:
         sample = json.loads(explorer_data)

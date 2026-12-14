@@ -9,6 +9,7 @@ from unittest.mock import patch
 import wave
 from zipfile import ZipFile
 
+import numpy as np
 import soundfile
 
 from scripts import build_static, serve_listener
@@ -123,11 +124,33 @@ class StaticBuildTests(unittest.TestCase):
                     with wave.open(io.BytesIO(wav)) as expected:
                         call_path, pcm, rate = call.args
                         self.assertEqual((call_path, rate), (path, expected.getframerate()))
-                        self.assertEqual(pcm, expected.readframes(expected.getnframes()))
-                    self.assertEqual(pcm, self.frames[2 * round(start * rate):2 * round(end * rate)])
+                        source_pcm = expected.readframes(expected.getnframes())
+                        self.assertEqual(source_pcm, self.frames[2 * round(start * rate):2 * round(end * rate)])
+                        # The encoder gets the same sample range, loudness-normalized.
+                        np.testing.assert_array_equal(pcm, build_static.normalize_frames(source_pcm, rate)[0])
             server_archive.archive.close()
 
         prepared_source = next(path for path in jobs if isinstance(path, Path))
         with patch.object(build_static, "encode_mp3") as encode:
             build_static.encode_recording((prepared_source, jobs[prepared_source]))
-            encode.assert_called_once_with(jobs[prepared_source][0][0], self.prepared_frames, 16000)
+            encode.assert_called_once()
+            path, samples, rate = encode.call_args.args
+            self.assertEqual((path, rate), (jobs[prepared_source][0][0], 16000))
+            np.testing.assert_array_equal(samples, build_static.normalize_frames(self.prepared_frames, 16000)[0])
+
+    def test_clips_are_normalized_to_one_loudness(self):
+        rng = np.random.default_rng(1)
+        rate = 48000
+        for level in (0.01, 0.05, 0.3):
+            noise = level * rng.standard_normal(rate * 2) * np.repeat(rng.random(20) > .3, rate // 10)
+            pcm = (np.clip(noise, -1, 1) * 32767).astype("<i2").tobytes()
+            samples, _ = build_static.normalize_frames(pcm, rate)
+            self.assertAlmostEqual(build_static.loudness_lufs(samples / 32768, rate),
+                                   build_static.LOUDNESS["target_lufs"], delta=0.1)
+        # A loud full-scale burst in a quiet clip is held under the peak ceiling instead.
+        spiky = np.zeros(rate * 2)
+        spiky[1000] = 0.9
+        spiky += 0.001 * rng.standard_normal(rate * 2)
+        samples, _ = build_static.normalize_frames((spiky * 32767).astype("<i2").tobytes(), rate)
+        self.assertLessEqual(20 * np.log10(np.abs(samples).max() / 32768),
+                             build_static.LOUDNESS["peak_ceiling_dbfs"] + 0.01)

@@ -72,5 +72,32 @@ export function clipsForPair(trial, [i, j]) {
       }
     }
   }
-  return best ? { a: best.a, b: best.b } : null;
+  if (!best) return null;
+  // The rules often put the model's favourite first; a random side keeps position out of it.
+  // Order by clip ID first so the side depends on neither the rule's order nor the voices'.
+  const [low, high] = best.a.id < best.b.id ? [best.a, best.b] : [best.b, best.a];
+  return hash(`${trial.seed}:side:${best.key}`) % 2 ? { a: high, b: low } : { a: low, b: high };
+}
+
+// About one trial in `every` (from `warmup` votes on) replays an earlier decisive vote with the
+// same clips on swapped sides, to measure how consistent the listener is. Each vote is replayed
+// at most once, only from at least `gap` votes back, in the current task and with neither voice
+// hidden. Returns { a, b, repeatOf } or null.
+export function repeatPair(clips, votes, task, sessionSeed, exclusions = [],
+  { every = 20, warmup = 20, gap = 10 } = {}) {
+  if (votes.length < warmup || hash(`${sessionSeed}:${votes.length}:repeat`) % every) return null;
+  const hidden = new Set(exclusions.map(({ voice }) => voice));
+  const repeated = new Set(votes.map(vote => vote.repeat_of).filter(Number.isInteger));
+  const byId = new Map(clips.map(clip => [clip.id, clip]));
+  const candidates = [];
+  votes.slice(0, Math.max(0, votes.length - gap)).forEach((vote, index) => {
+    if ((vote.answer !== "a" && vote.answer !== "b") || vote.task !== task) return;
+    if (Number.isInteger(vote.repeat_of) || repeated.has(index)) return;
+    if (hidden.has(vote.a.voice) || hidden.has(vote.b.voice)) return;
+    const a = byId.get(vote.a.clip);
+    const b = byId.get(vote.b.clip);
+    if (a && b) candidates.push({ a: b, b: a, repeatOf: index });
+  });
+  if (!candidates.length) return null;
+  return candidates[hash(`${sessionSeed}:${votes.length}:pick`) % candidates.length];
 }

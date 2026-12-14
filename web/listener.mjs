@@ -1,7 +1,7 @@
 import { FINALISTS } from "./acquire.mjs";
 import { nextPair } from "./pairs.mjs";
 import { GpClient } from "./gp-client.mjs";
-import { clipsForPair, LISTENER_STRATEGY, prepareTrial } from "./gp-listener.mjs";
+import { clipsForPair, LISTENER_STRATEGY, prepareTrial, repeatPair } from "./gp-listener.mjs";
 import { poolFromVoices, speakerId } from "./voices-model.mjs";
 import { createExplorer } from "./explorer.mjs";
 import {
@@ -293,8 +293,10 @@ async function renderPair(announcement = "") {
       const limit = new Promise((_, reject) => {
         timeout = setTimeout(() => reject(new Error("The GP worker did not answer within 5 minutes.")), 300000);
       });
+      const repeat = repeatPair(clips, session.votes, trial.task, session.seed, session.accent_exclusions);
       try {
-        selection = await Promise.race([chooseGpPair(trial, revision, isCurrent), limit]);
+        selection = repeat ? { clips: repeat, rule: "repeat", via: `vote ${repeat.repeatOf + 1}` }
+          : await Promise.race([chooseGpPair(trial, revision, isCurrent), limit]);
       } finally {
         clearTimeout(timeout);
       }
@@ -367,6 +369,7 @@ function vote(answer) {
     sentence: pair.a.sentence, answer,
     a: { clip: pair.a.id, voice: pair.a.voice },
     b: { clip: pair.b.id, voice: pair.b.voice },
+    ...(Number.isInteger(pair.repeatOf) ? { repeat_of: pair.repeatOf } : {}),
   });
   modelRevision += 1;
   persist();
