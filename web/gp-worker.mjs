@@ -12,15 +12,16 @@
 //   pairVariance: { pairs: [[first, second], ...] }
 //   covariance: { index }, row-major result
 //   draws: { index, count, seed }, one Float64Array per draw
-//   nextPair: { seed, history?, trial? } -> { pair: [first, second], rule, via }, or null when
+//   nextPair: { seed, history?, trial?, blocked?, rejected? } -> { pair: [first, second], rule, via }, or null when
 //     every pair has been asked. history: every presented pair [[first, second], ...], oldest
 //     first, including pairs answered Both, Neither or Skip (default: the model's
 //     comparisons); trial defaults to its length. Each call draws from makeRng(seed), so a
 //     caller that derives the seed from the session seed and trial gets the same pair on resume.
+//     blocked: voice indices; rejected: unplayable pairs. Neither registers exposures.
 //   shortlist: { names? } -> { plain, "spacing-0.6", "knn-10", "knn-20" } (voice indices)
 // The posterior covariance behind nextPair is built once per model revision, and the prior
 // Cholesky factor once per kernel setting.
-import { PosteriorView, RootCache, choosePair, parseStrategy, randomSource } from "./acquire.mjs";
+import { History, PosteriorView, RootCache, choosePair, parseStrategy, randomSource } from "./acquire.mjs";
 import { PoolGeometry } from "./geometry.mjs";
 import { GpClient } from "./gp-client.mjs";
 import { GpModel, GpSpace, makeRng, validateComparisons, validateVoice } from "./gp.mjs";
@@ -136,9 +137,17 @@ function queryModel(model, message, transfer, rules) {
       validateHistory(history, space.n);
       const trial = message.trial ?? history.length;
       if (!Number.isSafeInteger(trial) || trial < 0) throw new RangeError("invalid trial");
+      const blocked = message.blocked ?? [];
+      const rejected = message.rejected ?? [];
+      validateIndex(blocked, space.n);
+      validateHistory(rejected, space.n);
+      const asked = new History(space.n, history);
+      for (const voice of blocked) asked.block(voice);
+      for (const [a, b] of rejected) asked.exclude(a, b);
+      if (asked.exhausted) return null;
       const view = rules.view(model);
       return choosePair({
-        strategy: rules.strategy, view, history, trial, geometry: rules.geometry,
+        strategy: rules.strategy, view, history: asked, trial, geometry: rules.geometry,
         random: randomSource(view, makeRng(message.seed)),
       });
     }

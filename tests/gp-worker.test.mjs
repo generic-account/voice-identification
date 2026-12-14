@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { PosteriorView, choosePair, parseStrategy, randomSource } from "../web/acquire.mjs";
+import { History, PosteriorView, choosePair, parseStrategy, randomSource } from "../web/acquire.mjs";
 import { PoolGeometry } from "../web/geometry.mjs";
 import { GpModel, GpSpace, makeRng } from "../web/gp.mjs";
 import { shortlists } from "../web/shortlist.mjs";
@@ -290,4 +290,35 @@ test("a failed refit leaves the committed revision readable and can be retried",
   assert.equal((await submit(13)).revision, 13);
   assert.deepEqual((await query("refits", 13)).result, [{ refitAt: 10, appliedAt: 13 }]);
   assert.equal(attempts, 2);
+});
+
+test("every acquisition rule respects blocked voices and rejected sentence pairs", async () => {
+  for (const rule of ["random", "coverage", "bald", "maxvar", "ucb", "modes", "top-two-thompson"]) {
+    const send = harness();
+    const init = await send({ type: "init", pcs, strategy: { name: rule, model: "gp", rule } });
+    assert.equal(init.error, undefined, rule);
+    const query = {
+      type: "query", query: "nextPair", seed: "session:1", history: [[0, 4]],
+      trial: 1, blocked: [0, 4], rejected: [[1, 2], [2, 3]],
+    };
+    const reply = await send(query);
+    assert.equal(reply.error, undefined, rule);
+    assert.deepEqual([...reply.result.pair].sort(), [1, 3], rule);
+    const exhausted = await send({ ...query, history: [[0, 4], [3, 1]] });
+    assert.equal(exhausted.result, null, rule);
+  }
+});
+
+test("blocks change exhaustion and partners without changing presented history", () => {
+  const history = new History(4, [[0, 1], [2, 3], [3, 2]]);
+  history.block(0);
+  history.block(0);
+  history.exclude(1, 2);
+  assert.equal(history.count, 2);
+  assert.deepEqual(history.pairs, [[0, 1], [2, 3], [3, 2]]);
+  assert.deepEqual([...history.seen], [1, 1, 2, 2]);
+  assert.deepEqual([...history.partners(1)], [0, 0, 0, 1]);
+  assert.equal(history.exhausted, false);
+  history.block(3);
+  assert.equal(history.exhausted, true);
 });

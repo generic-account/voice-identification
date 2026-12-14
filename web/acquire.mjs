@@ -556,6 +556,8 @@ export class History {
     this.seen = new Int32Array(n);
     this.pairs = [];
     this.count = 0;
+    this.remaining = this.asked.length;
+    this.blocked = new Set();
     for (const [i, j] of history) this.record(i, j);
   }
 
@@ -566,7 +568,7 @@ export class History {
   }
 
   wasAsked(i, j) {
-    return this.asked[this.pairIndex(i, j)] === 1;
+    return Boolean(this.asked[this.pairIndex(i, j)]);
   }
 
   record(i, j) {
@@ -574,11 +576,27 @@ export class History {
       throw new RangeError("a history pair needs two different voice indices");
     }
     const p = this.pairIndex(i, j);
-    if (!this.asked[p]) this.count += 1;
-    this.asked[p] = 1;
+    if (!(this.asked[p] & 1)) this.count += 1;
+    if (!this.asked[p]) this.remaining -= 1;
+    this.asked[p] |= 1;
     this.seen[i] += 1;
     this.seen[j] += 1;
     this.pairs.push([i, j]);
+  }
+
+  // Unplayable pairs affect eligibility without registering an exposure.
+  exclude(i, j) {
+    const p = this.pairIndex(i, j);
+    if (!this.asked[p]) this.remaining -= 1;
+    this.asked[p] |= 2;
+  }
+
+  block(voice) {
+    if (this.blocked.has(voice)) return;
+    this.blocked.add(voice);
+    for (let j = 0; j < this.n; j++) {
+      if (j !== voice) this.exclude(voice, j);
+    }
   }
 
   // Voices that may still be paired with `leader` (partners).
@@ -589,7 +607,7 @@ export class History {
   }
 
   get exhausted() {
-    return this.count === this.asked.length;
+    return this.remaining === 0;
   }
 }
 
@@ -604,13 +622,17 @@ function ordered(pair, random) {
 
 // Uniform over unasked pairs: two uniforms per try. Python uses numpy's choice(n, 2) instead.
 export function randomPair(history, random) {
-  const { n } = history;
   if (history.exhausted) return null;
+  const eligible = history.blocked.size
+    ? Array.from({ length: history.n }, (_, i) => i).filter(i => !history.blocked.has(i)) : null;
+  const n = eligible?.length ?? history.n;
   for (;;) {
     const i = Math.min(n - 1, Math.floor(random.uniform() * n));
     let j = Math.min(n - 2, Math.floor(random.uniform() * (n - 1)));
     if (j >= i) j += 1;
-    if (!history.wasAsked(i, j)) return [i, j];
+    const a = eligible ? eligible[i] : i;
+    const b = eligible ? eligible[j] : j;
+    if (!history.wasAsked(a, b)) return [a, b];
   }
 }
 
@@ -621,8 +643,11 @@ export function coveragePair(history, random) {
   for (let i = 0; i < n; i++) u[i] = random.uniform();
   const order = Int32Array.from({ length: n }, (_, i) => i)
     .sort((a, b) => (seen[a] - seen[b]) || (u[a] - u[b]) || (a - b));
-  const first = order[0];
-  for (let k = 1; k < n; k++) if (!history.wasAsked(first, order[k])) return [first, order[k]];
+  const first = order.find(i => !history.blocked.has(i));
+  if (first === undefined) return null;
+  for (const second of order) {
+    if (first !== second && !history.wasAsked(first, second)) return [first, second];
+  }
   return null;
 }
 
@@ -715,13 +740,14 @@ export function differenceUcb(view, leader, beta, allowed) {
 }
 
 // The voices maxvar pairs among: the top share by mean + beta·sd, in index order.
-export function maxvarPool(view, topFraction, beta) {
+export function maxvarPool(view, topFraction, beta, blocked = new Set()) {
   const { n, mean } = view;
-  if (topFraction >= 1) return Int32Array.from({ length: n }, (_, i) => i);
+  const order = Int32Array.from({ length: n }, (_, i) => i).filter(i => !blocked.has(i));
+  if (topFraction >= 1) return order;
   const d = view.diag();
   const ucb = Float64Array.from(mean, (m, i) => m + beta * Math.sqrt(Math.max(d[i], 0)));
-  const order = Int32Array.from({ length: n }, (_, i) => i).sort((a, b) => (ucb[b] - ucb[a]) || (a - b));
-  return order.slice(0, Math.max(2, Math.ceil(topFraction * n))).sort();
+  order.sort((a, b) => (ucb[b] - ucb[a]) || (a - b));
+  return order.slice(0, Math.max(2, Math.ceil(topFraction * order.length))).sort();
 }
 
 // Most uncertain unasked difference within maxvarPool (maxvar_pair). Returns
@@ -730,7 +756,7 @@ export function maxvarPair(view, history, { top_fraction: topFraction, beta }) {
   const { n } = view;
   const C = view.covariance();
   const d = view.diag();
-  const pool = maxvarPool(view, topFraction, beta);
+  const pool = maxvarPool(view, topFraction, beta, history.blocked);
   let best = -Infinity;
   let pair = null;
   for (let x = 0; x < pool.length; x++) {
@@ -826,9 +852,18 @@ export function outsidePair(view, history, geometry, reps, reach, beta) {
   return { pair: ucbPair(view, history, beta), via: "ucb" };
 }
 
+function eligibleWinner(values, blocked) {
+  if (!blocked.size) return argmax(values);
+  let winner = -1;
+  for (let i = 0; i < values.length; i++) {
+    if (!blocked.has(i) && (winner < 0 || values[i] > values[winner])) winner = i;
+  }
+  return winner;
+}
+
 export function modesPair(view, history, geometry, random, knobs) {
   const draws = random.draws ? random.draws(knobs.draws, 1) : Array.from({ length: knobs.draws }, () => random.draw(1));
-  const winners = Int32Array.from(draws, argmax);
+  const winners = Int32Array.from(draws, draw => eligibleWinner(draw, history.blocked));
   return { ...modesFromWinners(view, history, geometry, winners, knobs), winners };
 }
 
@@ -836,13 +871,13 @@ export function modesPair(view, history, geometry, random, knobs) {
 // the best allowed voice of the last draw (challenger).
 export function challenger(history, random, leader, temperature, exclude = [], unasked = true) {
   const { n } = history;
-  const allowed = unasked ? history.partners(leader) : Uint8Array.from({ length: n }, (_, j) => (j !== leader ? 1 : 0));
+  const allowed = unasked ? history.partners(leader) : Uint8Array.from({ length: n }, (_, j) => (j !== leader && !history.blocked.has(j) ? 1 : 0));
   for (const voice of exclude) allowed[voice] = 0;
   if (!allowed.some(Boolean)) return null;
   let f = null;
   for (let r = 0; r < RETRIES; r++) {
     f = random.draw(temperature);
-    const best = argmax(f);
+    const best = eligibleWinner(f, history.blocked);
     if (allowed[best]) return best;
   }
   let best = -1;
@@ -852,7 +887,7 @@ export function challenger(history, random, leader, temperature, exclude = [], u
 
 // Top-two Thompson for duels (top_two_pair).
 export function topTwoPair(history, random, { beta, temperature }) {
-  let leader = argmax(random.draw(temperature));
+  let leader = eligibleWinner(random.draw(temperature), history.blocked);
   let excluded = [];
   if (random.uniform() >= beta) {
     const replacement = challenger(history, random, leader, temperature, [], false);

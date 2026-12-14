@@ -1,4 +1,7 @@
 import { nextPair } from "./pairs.mjs";
+import { GpClient } from "./gp-client.mjs";
+import { clipsForPair, LISTENER_STRATEGY, prepareTrial } from "./gp-listener.mjs";
+import { poolFromVoices, speakerId } from "./voices-model.mjs";
 import { createExplorer } from "./explorer.mjs";
 import {
   availableVoices, parseShortlist, renderPreferences, renderShortlist, shortlistLink, voiceName,
@@ -175,39 +178,131 @@ function showStar(side) {
 }
 
 let explorer = null;
+let gp = null;
+let pool = null;
+let gpReady;
+let modelRevision = 0;
+let fittedRevision = -1;
+let fitting;
+let scores = null;
+let ranked = [];
+let pairRequest = 0;
+let fallbackLogged = false;
+
+function logFallback(reason) {
+  if (fallbackLogged) return;
+  fallbackLogged = true;
+  console.warn("Using the coverage scheduler.", reason);
+}
 
 // Ranking scores color the voice explorer, scaled across the voices compared so far.
 function updatePreferences() {
-  const ranked = renderPreferences(clips, features, session, play);
+  ranked = renderPreferences(clips, features, session, play, scores);
   if (!explorer) return;
   const low = Math.min(...ranked.map(row => row.score));
   const high = Math.max(...ranked.map(row => row.score));
   explorer.setScores(new Map(ranked.map(row => [
-    row.voice.replace(/^clac:/, ""), high - low > 1e-6 ? (row.score - low) / (high - low) : 0.5,
+    speakerId(row.voice), high - low > 1e-6 ? (row.score - low) / (high - low) : 0.5,
   ])));
 }
 
 async function loadExplorer() {
+  const response = await fetch("explorer.json");
+  if (!response.ok) throw new Error(`Explorer request failed (${response.status})`);
+  const data = await response.json();
+  if (data.schema_version !== 1) throw new Error("Invalid explorer data");
+  explorer = createExplorer(data, { play });
+  byId("explorer").hidden = false;
+  return data;
+}
+
+async function startGp() {
   try {
-    const response = await fetch("explorer.json");
-    if (!response.ok) return;
-    const data = await response.json();
-    if (data.schema_version !== 1) return;
-    byId("explorer").hidden = false;
-    explorer = createExplorer(data, { play });
-    updatePreferences();
+    pool = poolFromVoices(await loadExplorer());
+    if (pool.n < 2 || pool.index.size !== pool.n ||
+        !pool.ids.every(id => typeof id === "string" && id) || !pool.pcs.every(Number.isFinite)) {
+      throw new Error("Invalid explorer voice pool");
+    }
+    const { pcs, n, d } = pool;
+    gp = new GpClient();
+    await gp.init({ pcs, n, d, strategy: LISTENER_STRATEGY });
   } catch (error) {
-    console.error(error);
+    gp?.close();
+    gp = null;
+    logFallback(error);
   }
 }
 
-function renderPair(announcement = "") {
+async function chooseGpPair(trial, revision, isCurrent) {
+  // A playlist or accent change needs a fresh mask, but can reuse the same fit.
+  if (fittedRevision !== revision) {
+    fittedRevision = revision;
+    fitting = gp.comparisons(trial.comparisons, revision).then(() => gp.mean(revision));
+  }
+  const { result: mean } = await fitting;
+  if (!isCurrent()) return null;
+  scores = new Map(pool.ids.map((id, i) => [`clac:${id}`, mean[i]]));
+
+  const rejected = [];
+  const maxAttempts = 8;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const { result } = await gp.nextPair(trial.seed, trial.history, revision, {
+      blocked: trial.blocked, rejected, trial: trial.trial,
+    });
+    if (!isCurrent()) return null;
+    if (!result) {
+      logFallback("The GP returned no eligible voice pair.");
+      return null;
+    }
+    const clips = clipsForPair(trial, result.pair);
+    if (clips) return { ...result, clips };
+    rejected.push(result.pair);
+  }
+  logFallback("The GP did not find a matched sentence within eight attempts.");
+  return null;
+}
+
+async function renderPair(announcement = "") {
+  const request = ++pairRequest;
+  const revision = modelRevision;
+  const isCurrent = () => request === pairRequest && revision === modelRevision;
+  const started = performance.now();
   stopPlayback();
   const comparison = byId("comparison");
+  pair = null;
+  comparison.hidden = true;
+  showStatus();
+  const timer = setTimeout(() => {
+    if (isCurrent()) showStatus("Choosing the next pair…");
+  }, 300);
+  let selection;
+  let trial;
+  try {
+    await gpReady;
+    if (!isCurrent()) return;
+    if (gp) {
+      trial = prepareTrial(clips, pool, session.votes, session.playlist, session.seed, session.accent_exclusions);
+      selection = await chooseGpPair(trial, revision, isCurrent);
+    }
+  } catch (error) {
+    if (!isCurrent()) return;
+    gp?.close();
+    gp = null;
+    scores = null;
+    logFallback(error);
+  } finally {
+    clearTimeout(timer);
+  }
+  if (!isCurrent()) return;
   const excluded = new Set(session.accent_exclusions.map(entry => entry.voice));
   const eligible = clips.filter(clip => !excluded.has(clip.voice));
-  pair = nextPair(eligible, session.votes, session.playlist, session.seed);
+  pair = selection?.clips ?? nextPair(eligible, session.votes, session.playlist, session.seed);
   comparison.hidden = !pair;
+  if (pair) console.info("Listening pair", {
+    trial: trial?.trial ?? session.votes.length,
+    rule: selection?.rule ?? "coverage", via: selection?.via ?? "fallback",
+    ms: Math.round(performance.now() - started),
+  });
   const inPlaylist = entry => session.playlist === "mixed" || entry.task === session.playlist;
   const voices = new Set(eligible.filter(inPlaylist).map(clip => clip.voice)).size;
   const comparisons = session.votes.filter(inPlaylist).length;
@@ -258,6 +353,7 @@ function vote(answer) {
     a: { clip: pair.a.id, voice: pair.a.voice },
     b: { clip: pair.b.id, voice: pair.b.voice },
   });
+  modelRevision += 1;
   persist();
   renderPair("Next pair ready.");
 }
@@ -279,7 +375,7 @@ byId("restore-accents").addEventListener("click", () => {
 });
 
 byId("share-link").addEventListener("click", async () => {
-  const link = shortlistLink(clips, session);
+  const link = shortlistLink(clips, session, ranked);
   if (!link) return;
   const field = byId("share-url");
   const note = byId("share-status");
@@ -315,12 +411,13 @@ try {
     renderShortlist(clips, features, shared.ranked, play);
     renderShortlist(clips, features, shared.starred, play, "shared-starred-list");
   } else {
+    gpReady = startGp();
     await restoreBackup();
+    modelRevision += 1;
     task.disabled = false;
     persist();
     renderPair();
     renderBookmarks();
-    loadExplorer();
   }
 } catch (error) {
   console.error(error);

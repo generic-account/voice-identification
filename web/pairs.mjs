@@ -1,8 +1,8 @@
-function compareKey(a, b) {
+export function compareKey(a, b) {
   return JSON.stringify([a, b].sort());
 }
 
-function hash(value) {
+export function hash(value) {
   let result = 2166136261;
   for (const character of value) {
     result = Math.imul(result ^ character.charCodeAt(0), 16777619);
@@ -10,11 +10,16 @@ function hash(value) {
   return result >>> 0;
 }
 
+export function playlistTasks(playlist, votes) {
+  if (playlist !== "mixed") return [playlist];
+  return votes.at(-1)?.task === "grandfather"
+    ? ["rainbow", "grandfather"] : ["grandfather", "rainbow"];
+}
+
 // Given the same catalog and vote history, a session resumes at the same pair.
 export function nextPair(clips, votes, task, seed) {
   if (task === "mixed") {
-    const [first, second] = votes.at(-1)?.task === "grandfather"
-      ? ["rainbow", "grandfather"] : ["grandfather", "rainbow"];
+    const [first, second] = playlistTasks(task, votes);
     return nextPair(clips, votes, first, seed) ?? nextPair(clips, votes, second, seed);
   }
   const groups = new Map();

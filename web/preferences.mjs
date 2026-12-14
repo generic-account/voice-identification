@@ -1,5 +1,5 @@
-// A regularized Bradley–Terry fit. Only explicit A/B choices are comparisons.
-export function rankVoices(votes, eligible) {
+// Only explicit A/B choices between available voices contribute to the displayed record.
+function voiceRecords(votes, eligible) {
   const entries = new Map();
   const comparisons = [];
   for (const { a, b, answer } of votes) {
@@ -13,7 +13,12 @@ export function rankVoices(votes, eligible) {
     entries.get(loser).losses++;
     comparisons.push([entries.get(winner), entries.get(loser)]);
   }
-  const ranked = [...entries.values()];
+  return { ranked: [...entries.values()], comparisons };
+}
+
+// A regularized Bradley–Terry fit.
+export function rankVoices(votes, eligible) {
+  const { ranked, comparisons } = voiceRecords(votes, eligible);
   const maxDegree = ranked.reduce((max, row) => Math.max(max, row.wins + row.losses), 1);
   const step = 1 / (1 + maxDegree / 2);
   for (let pass = 0; pass < 100; pass++) {
@@ -31,6 +36,17 @@ export function rankVoices(votes, eligible) {
     }
     if (movement < 0.00001) break;
   }
+  return assignRanks(ranked);
+}
+
+export function rankPosterior(votes, eligible, scores) {
+  const { ranked } = voiceRecords(votes, eligible);
+  return assignRanks(ranked.filter(row => scores.has(row.voice)).map(row => ({
+    ...row, score: scores.get(row.voice),
+  })));
+}
+
+function assignRanks(ranked) {
   ranked.sort((a, b) => b.score - a.score || a.voice.localeCompare(b.voice));
   let rank = 1;
   return ranked.map((row, index) => {
@@ -75,8 +91,7 @@ const shortId = voice => encodeURIComponent(voice.replace(/^clac:/, ""));
 const fullId = id => (id.includes(":") ? id : `clac:${id}`);
 
 // Links carry voice IDs only, never votes. CLAC IDs drop their prefix to stay short.
-export function shortlistLink(clips, session) {
-  const ranked = rankVoices(session.votes, availableVoices(clips, session));
+export function shortlistLink(clips, session, ranked = rankVoices(session.votes, availableVoices(clips, session))) {
   const starred = session.bookmarks.map(bookmark => bookmark.voice);
   if (!ranked.length && !starred.length) return "";
   const parts = [`${shortlistKey}=${ranked.slice(0, shortlistSize).map(row => shortId(row.voice)).join(",")}`];
@@ -116,9 +131,9 @@ export function renderShortlist(clips, features, voices, playClip, listId = "sho
   });
 }
 
-export function renderPreferences(clips, features, session, playClip) {
+export function renderPreferences(clips, features, session, playClip, scores) {
   const available = availableVoices(clips, session);
-  const ranked = rankVoices(session.votes, available);
+  const ranked = scores ? rankPosterior(session.votes, available, scores) : rankVoices(session.votes, available);
 
   function replay(voice) {
     const button = el("button", "Play");

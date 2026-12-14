@@ -69,9 +69,9 @@ export class GpClient {
   }
 
   // The strategy's next pair: { pair, rule, via }. history: presented pairs (default: the
-  // model's comparisons). Derive `seed` from the session seed and trial for reproducible resumes.
-  nextPair(seed, history, revision) {
-    return this._send("query", { query: "nextPair", seed, history, revision });
+  // model's comparisons). blocked lists voice indices; rejected lists unplayable pairs. Derive `seed` from the session seed and trial for reproducible resumes.
+  nextPair(seed, history, revision, { blocked, rejected, trial } = {}) {
+    return this._send("query", { query: "nextPair", seed, history, revision, blocked, rejected, trial });
   }
 
   // Shortlists of voice indices by variant name (default: every ported variant).
