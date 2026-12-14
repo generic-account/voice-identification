@@ -282,7 +282,17 @@ async function renderPair(announcement = "") {
     if (!isCurrent()) return;
     if (gp) {
       trial = prepareTrial(clips, pool, session.votes, session.playlist, session.seed, session.accent_exclusions);
-      selection = await chooseGpPair(trial, revision, isCurrent);
+      // A refit at ~400 comparisons can take a few minutes on a slow phone. Past that, assume
+      // the worker is stuck and fall back rather than wait forever.
+      let timeout;
+      const limit = new Promise((_, reject) => {
+        timeout = setTimeout(() => reject(new Error("The GP worker did not answer within 5 minutes.")), 300000);
+      });
+      try {
+        selection = await Promise.race([chooseGpPair(trial, revision, isCurrent), limit]);
+      } finally {
+        clearTimeout(timeout);
+      }
     }
   } catch (error) {
     if (!isCurrent()) return;
@@ -375,7 +385,7 @@ byId("restore-accents").addEventListener("click", () => {
 });
 
 byId("share-link").addEventListener("click", async () => {
-  const link = shortlistLink(clips, session, ranked);
+  const link = shortlistLink(clips, session, ranked.length ? ranked : undefined);
   if (!link) return;
   const field = byId("share-url");
   const note = byId("share-status");
