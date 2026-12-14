@@ -322,3 +322,45 @@ test("blocks change exhaustion and partners without changing presented history",
   history.block(3);
   assert.equal(history.exhausted, true);
 });
+
+test("a post that throws does not stall later requests", async () => {
+  let throwOnce = true;
+  const replies = [];
+  const handle = createGpMessageHandler(reply => {
+    if (throwOnce) {
+      throwOnce = false;
+      throw new Error("clone failed");
+    }
+    replies.push(reply);
+  }, localRefitter);
+  await assert.rejects(handle({ id: 0, type: "init", pcs }), /clone failed/);
+  await handle({ id: 1, type: "query", query: "hyper" });
+  assert.equal(replies.at(-1).id, 1);
+  assert.ok(replies.at(-1).result);
+});
+
+test("a fresh lag-0 history in the worker scores only the last refit", async () => {
+  const comparisons = [...history, ...history.map(([a, b]) => [b, a, false])];
+  let selections = 0;
+  const send = harness(inputs => {
+    const local = localRefitter(inputs);
+    return { select(c) { selections += 1; return local.select(c); }, close() {} };
+  });
+  await send({ type: "init", pcs, options: { refitLag: 0 } });
+  await send({ type: "comparisons", comparisons, revision: 1 });
+  const replay = new GpModel(new GpSpace(pcs), { evidence: "ep" });
+  for (const comparison of comparisons) replay.add(...comparison);
+  assert.deepEqual((await send({ type: "query", query: "mean" })).result, replay.posterior.mean);
+  assert.equal(selections, 0); // restore scores its one refit in place, as before the lag
+});
+
+test("without a Worker global the default refitter scores refits in place", async () => {
+  assert.equal(typeof Worker, "undefined");
+  const replies = [];
+  const handle = createGpMessageHandler(reply => replies.push(reply)); // default refitter
+  await handle({ id: 0, type: "init", pcs, options: { refitLag: 3 } });
+  await handle({ id: 1, type: "comparisons", comparisons: history.slice(0, 14), revision: 14 });
+  assert.equal(replies.at(-1).error, undefined);
+  await handle({ id: 2, type: "query", query: "refits" });
+  assert.deepEqual(replies.at(-1).result, [{ refitAt: 10, appliedAt: 13 }]);
+});

@@ -37,17 +37,39 @@ class RefitClient extends GpClient {
   }
 }
 
+// Score a prefix in this worker (slower for the listener: it blocks pair queries).
+export function selectRefitHere(inputs, comparisons) {
+  const model = new GpModel(new GpSpace(inputs.pcs, inputs.n, inputs.d), inputs.options);
+  for (const comparison of comparisons) model._record(...comparison);
+  return model._selectRefit();
+}
+
+// Grid searches run in a nested worker. If it cannot start or fails, retry once with a new
+// one, then score in this worker for the rest of the session so the model keeps refitting.
 function createWorkerRefitter(inputs) {
   let client;
   let ready;
+  let failures = 0;
+  const drop = error => {
+    failures += 1;
+    client?.close();
+    client = null;
+    if (failures === 2) console.warn("GP refit worker failed; scoring refits in the model worker.", error);
+  };
   return {
     async select(comparisons) {
-      if (!client || client.failure) {
-        client = new RefitClient(new Worker(new URL("./gp-refit-worker.mjs", import.meta.url), { type: "module" }));
-        ready = client.init(inputs);
+      if (failures >= 2 || typeof Worker === "undefined") return selectRefitHere(inputs, comparisons);
+      try {
+        if (!client || client.failure) {
+          client = new RefitClient(new Worker(new URL("./gp-refit-worker.mjs", import.meta.url), { type: "module" }));
+          ready = client.init(inputs);
+        }
+        await ready;
+        return await client.select(comparisons);
+      } catch (error) {
+        drop(error);
+        return this.select(comparisons);
       }
-      await ready;
-      return client.select(comparisons);
     },
     close() { client?.close(); },
   };
@@ -231,6 +253,10 @@ export function createGpMessageHandler(post, createRefitter = createWorkerRefitt
             }) : new GpModel(model.space, model.options);
             const nextRefitter = hasPrefix ? refitter : createRefitter(pool);
             try {
+              if (!next.T && !next.options.refitLag) {
+                // Without a lag, only the last scheduled refit affects the restored state.
+                next.restore(comparisons);
+              }
               // A fresh history skips refits that a later lagged application supersedes.
               if (!next.T) next._recordLagPrefix(comparisons, at => startRefit(nextRefitter, comparisons.slice(0, at)));
               for (let i = next.T; i < comparisons.length; i++) {
@@ -265,9 +291,11 @@ export function createGpMessageHandler(post, createRefitter = createWorkerRefitt
   }
   // Keep revisions and queries in request order even if a revision has to
   // await a result at its application count.
+  // A throwing post (e.g. a clone error) must not stall every later request.
   return message => {
-    queue = queue.then(() => handle(message));
-    return queue;
+    const handled = queue.then(() => handle(message));
+    queue = handled.catch(() => {});
+    return handled;
   };
 }
 
