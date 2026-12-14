@@ -6,6 +6,8 @@ Usage:
 Every strategy meets the same listeners (same taste, same noise settings, same
 random answer stream), so differences come from the strategies, not luck of the draw.
 Rows are appended per finished session; a rerun skips sessions already in the file.
+Seconds measures the comparison loop, including checkpoint scoring. Ceiling
+calculations are timed separately in ceiling_seconds on the strategy that runs them.
 """
 
 import argparse
@@ -34,6 +36,8 @@ HELD_OUT_PAIRS = 3000
 SHORTLIST = 10
 SPACINGS = (0.4, 0.6, 0.8, 1.0)
 NEIGHBORS = (10, 20)
+SEED_SET_TAG = 0xB28ADEED
+SHORTLIST_TAG = 0x53484F52
 # These IDs are part of the archived pilot's random streams.
 PILOT_SELECTORS = {
     "random": 0, "coverage": 1, "item-coverage": 2, "ideal-bald": 3,
@@ -64,7 +68,7 @@ def setup():
     raw_kernels = [0.8 * matern52(raw_distance, length * median) + 0.2 * linear
                    for length in kernels.lengths]
     _state.update(pool=pool, kernels=kernels, distance=distance, neighbors=neighbors,
-                  spacing=0.4 * kernels.median_distance, raw_kernels=raw_kernels, ceilings={})
+                  spacing=0.4 * kernels.median_distance, raw_kernels=raw_kernels)
 
 
 def ranks(values):
@@ -192,13 +196,21 @@ def measure(listener, model, trial, held_out, shortlist_rng):
     return row
 
 
-def seed_key(seed_set):
-    index = SEED_SETS.index(seed_set)
-    return (index,) if index else ()
+def listener_entropy(family, snr_index, rep, seed_set):
+    entropy = [rep, FAMILIES.index(family), snr_index]
+    if seed_set != "pilot":
+        entropy.extend([SEED_SET_TAG, SEED_SETS.index(seed_set)])
+    return entropy
 
 
 def listener_seed_sequence(family, snr_index, rep, seed_set):
-    return np.random.SeedSequence([rep, FAMILIES.index(family), snr_index], spawn_key=seed_key(seed_set))
+    return np.random.SeedSequence(listener_entropy(family, snr_index, rep, seed_set))
+
+
+def shortlist_seed_sequence(family, snr_index, rep, seed_set):
+    # Include the set index on pilot too: shortlist draws were added after the archive.
+    return np.random.SeedSequence([rep, FAMILIES.index(family), snr_index,
+                                   SEED_SET_TAG, SEED_SETS.index(seed_set), SHORTLIST_TAG])
 
 
 def selector_seed_sequence(family, snr_index, rep, seed_set, name):
@@ -207,12 +219,11 @@ def selector_seed_sequence(family, snr_index, rep, seed_set, name):
     else:
         digest = hashlib.blake2b(name.encode(), digest_size=16).digest()
         name_key = [int.from_bytes(digest[i:i + 4], "little") for i in range(0, len(digest), 4)]
-    return np.random.SeedSequence([rep, FAMILIES.index(family), snr_index, *name_key],
-                                  spawn_key=seed_key(seed_set))
+    return np.random.SeedSequence([*listener_entropy(family, snr_index, rep, seed_set), *name_key])
 
 
 def session(job):
-    family, snr_index, rep, strategy, budget, seed_set = job
+    family, snr_index, rep, strategy, budget, seed_set, compute_ceilings = job
     pool, kernels = _state["pool"], _state["kernels"]
     n = len(pool.ids)
     seed = listener_seed_sequence(family, snr_index, rep, seed_set)
@@ -222,11 +233,11 @@ def session(job):
     held_rng = np.random.default_rng(held_seed)
     first = held_rng.integers(n, size=HELD_OUT_PAIRS)
     second = (first + held_rng.integers(1, n, size=HELD_OUT_PAIRS)) % n
-    shortlist_rng = np.random.default_rng(held_seed.spawn(1)[0])
+    shortlist_rng = np.random.default_rng(shortlist_seed_sequence(family, snr_index, rep, seed_set))
     selector_seed = selector_seed_sequence(family, snr_index, rep, seed_set, strategy.name)
     selector = Selector(strategy, n, np.random.default_rng(selector_seed))
     model = Model(kernels, strategy.model, **strategy.model_options)
-    rows, started = [], time.time()
+    rows, started = [], time.perf_counter()
     for trial in range(budget):
         i, j = selector.next_pair(model, trial)
         selector.record(i, j)
@@ -234,22 +245,24 @@ def session(job):
         model.add(i, j, chose_first)
         if trial + 1 in CHECKPOINTS:
             rows.append(measure(listener, model, trial + 1, (first, second), shortlist_rng))
-    seconds = round(time.time() - started, 1)
-    key = (seed_set, family, snr_index, rep)
-    ceilings = _state["ceilings"]
-    if key not in ceilings:
-        ceilings[key] = ceiling(listener.utility), ridge_ceiling(listener.utility, _state["raw_kernels"])
-    ceiling_pc, ceiling_raw = ceilings[key]
+    seconds = round(time.perf_counter() - started, 1)
+    ceiling_pc = ceiling_raw = ceiling_seconds = None
+    if compute_ceilings:
+        started = time.perf_counter()
+        ceiling_pc = ceiling(listener.utility)
+        ceiling_raw = ridge_ceiling(listener.utility, _state["raw_kernels"])
+        ceiling_seconds = round(time.perf_counter() - started, 3)
     legacy_pilot = seed_set == "pilot" and strategy.name in PILOT_SELECTORS and strategy.name != "random"
     base = {"family": family, "snr": listener.snr, "rep": rep, "strategy": strategy.name,
             "seed_set": seed_set, "budget": budget, "strategy_config": asdict(strategy),
             "description": listener.description, "lapse": float(listener.lapse),
             "position_bias": float(listener.position_bias), "drift": float(listener.drift_size),
             "fatigue": float(listener.fatigue), "seconds": seconds, "ceiling_raw": ceiling_raw,
+            "ceiling_seconds": ceiling_seconds,
             "ceiling": None if legacy_pilot else ceiling_pc,
             "hyper": model.hyper}
-    if legacy_pilot:
-        # Preserve the pilot's random-only column and still support standalone reruns.
+    if legacy_pilot and compute_ceilings:
+        # Preserve the archive's random-only ceiling column for built-in pilot strategies.
         base["ceiling_pcs"] = ceiling_pc
     return [{**base, **row} for row in rows]
 
@@ -267,7 +280,7 @@ def family_multipliers(value):
 def burst_arguments(argv):
     """Burst shell-quotes {args} into one argument, so unpack that argument here."""
     if "BURST_TASK" in os.environ and argv:
-        params = json.loads(os.environ.get("BURST_PARAMS", "{}"))
+        params = json.loads(os.environ.get("BURST_PARAMS") or "{}")
         if argv[-1] == params.get("args"):
             return [*argv[:-1], *shlex.split(argv[-1])]
         if argv[-1] == "{args}":
@@ -317,7 +330,8 @@ def main(argv=None):
                     if all(resume_key({**base, "trial": trial}) in done for trial in trials):
                         skipped += 1
                     else:
-                        jobs.append((family, snr_index, rep, strategy, args.budget, args.seed_set))
+                        jobs.append((family, snr_index, rep, strategy, args.budget, args.seed_set,
+                                     name == names[0]))
     # Slow strategies first, so the pool does not end on one long straggler.
     jobs.sort(key=lambda job: job[3].rule in ("random", "coverage"))
     print(f"{len(jobs)} sessions to run, {skipped} already done", flush=True)

@@ -28,15 +28,23 @@ class SeedsTest(unittest.TestCase):
             new = run.selector_seed_sequence("monotone", 2, 8, "pilot", name)
             np.testing.assert_array_equal(old.generate_state(8), new.generate_state(8))
 
-    def test_seed_sets_have_disjoint_listener_streams(self):
-        streams = []
+    def test_all_seed_streams_and_their_children_are_disjoint(self):
+        states = {}
         for seed_set in run.SEED_SETS:
             for family in FAMILIES:
                 for snr_index in range(4):
-                    for rep in range(3):
-                        seed = run.listener_seed_sequence(family, snr_index, rep, seed_set)
-                        streams.extend(tuple(child.generate_state(4)) for child in seed.spawn(3))
-        self.assertEqual(len(streams), len(set(streams)))
+                    for rep in (0, 1, 2, 7, 32, 103, 1000, 2**32):
+                        args = (family, snr_index, rep, seed_set)
+                        parent = run.listener_seed_sequence(*args)
+                        streams = [*parent.spawn(3), run.shortlist_seed_sequence(*args)]
+                        for name in (*STRATEGIES, "custom"):
+                            streams.append(run.selector_seed_sequence(*args, name))
+                        for stream in streams:
+                            for seed in (stream, *stream.spawn(2)):
+                                state = tuple(seed.generate_state(4))
+                                previous = states.setdefault(state, seed_set)
+                                # Within-pilot child aliases are part of the legacy seed scheme.
+                                self.assertEqual(previous, seed_set, (args, seed.entropy, seed.spawn_key))
 
     def test_selector_stream_depends_on_name_not_order(self):
         configs = [{"name": name, "model": "gp", "rule": "random"} for name in ("one", "two")]
@@ -97,15 +105,42 @@ class SessionTest(unittest.TestCase):
             run.setup()
 
     def test_short_session_is_deterministic(self):
-        job = ("multi", 2, 0, STRATEGIES["gp-bald"], 10, "confirm")
+        job = ("multi", 2, 0, STRATEGIES["gp-bald"], 10, "confirm", True)
         first, second = (run.session(job)[0] for _ in range(2))
         for row in (first, second):
             del row["seconds"]
+            del row["ceiling_seconds"]
         self.assertEqual(first, second)
         self.assertEqual(first["strategy_config"]["name"], "gp-bald")
         self.assertEqual(first["seed_set"], "confirm")
         self.assertTrue(np.isfinite(first["ceiling_raw"]))
         self.assertTrue(all("mode_coverage" in item for item in first["shortlists"].values()))
+
+    def test_ceilings_are_calculated_once_by_first_requested_strategy(self):
+        with TemporaryDirectory() as root:
+            output = Path(root) / "results.jsonl"
+            with (patch.object(run, "Workers") as pool,
+                  patch.object(run, "ceiling", return_value=0.6) as pc,
+                  patch.object(run, "ridge_ceiling", return_value=0.8) as raw,
+                  patch.object(run.time, "perf_counter", side_effect=[0, 1, 2, 3, 4, 8])):
+                workers = pool.return_value.__enter__.return_value
+                workers.imap_unordered.side_effect = lambda run_job, jobs: map(run_job, jobs)
+                run.main(["--families", "monotone", "--snr", "2", "--reps", "1", "--budget", "10",
+                          "--strategies", "random", "gp-bald", "--workers", "2", "--seed-set", "confirm",
+                          "--out", str(output)])
+            rows = list(run.read_rows(output))
+        pc.assert_called_once()
+        raw.assert_called_once()
+        candidate, reference = rows  # The worker queue puts gp-bald first.
+        self.assertEqual(candidate["strategy"], "gp-bald")
+        self.assertEqual(candidate["seconds"], 1)
+        for field in ("ceiling", "ceiling_raw", "ceiling_seconds"):
+            self.assertIsNone(candidate[field])
+        self.assertEqual(reference["strategy"], "random")
+        self.assertEqual(reference["ceiling"], 0.6)
+        self.assertEqual(reference["ceiling_raw"], 0.8)
+        self.assertEqual(reference["seconds"], 1)
+        self.assertEqual(reference["ceiling_seconds"], 4)
 
     def test_each_shortlist_has_ten_distinct_voices(self):
         model = Model(run._state["kernels"], "gp")

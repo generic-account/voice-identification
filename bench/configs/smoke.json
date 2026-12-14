@@ -1,0 +1,5 @@
+[
+  {"name": "random", "model": "gp", "rule": "random", "epsilon": 0},
+  {"name": "gp-bald", "model": "gp", "rule": "bald"},
+  {"name": "gp-thompson", "model": "gp", "rule": "thompson"}
+]

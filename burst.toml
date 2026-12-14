@@ -1,9 +1,31 @@
 [env]
-setup = '(test -x "$BURST_ENV/venv/bin/python" || python3 -m venv "$BURST_ENV/venv") && "$BURST_ENV/venv/bin/python" -m pip install -q -r requirements-bench.txt'
+setup = '''
+set -e
+venv="$BURST_ENV/venv"
+if ! "$venv/bin/python" -m pip --version >/dev/null 2>&1; then
+    if [ -d "$venv" ]; then
+        python3 -c 'import shutil, sys; shutil.rmtree(sys.argv[1])' "$venv"
+    fi
+    python3 -m venv "$venv"
+fi
+if ! "$venv/bin/python" -c '
+import sys
+from pathlib import Path
+
+import numpy
+import scipy
+
+pins = set(Path("requirements-bench.txt").read_text().splitlines())
+installed = {f"{module.__name__}=={module.__version__}" for module in (numpy, scipy)}
+sys.exit(installed != pins)
+'; then
+    "$venv/bin/python" -m pip install -q -r requirements-bench.txt
+fi
+'''
 files = ["requirements-bench.txt"]
 
 [run]
-command = 'OPENBLAS_NUM_THREADS=1 "$BURST_ENV/venv/bin/python" -m bench.run --out "$BURST_OUT/results.jsonl" {args}'
+command = 'OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 "$BURST_ENV/venv/bin/python" -m bench.run --out "$BURST_OUT/results.jsonl" {args}'
 timeout = 14400
 parallel = 1
 data = ["voices"]

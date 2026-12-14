@@ -1,0 +1,6 @@
+tasks = [
+  { args = "--config bench/configs/smoke.json --seed-set pilot --reps 1 --first-rep 0 --budget 100 --families null monotone" },
+  { args = "--config bench/configs/smoke.json --seed-set pilot --reps 1 --first-rep 0 --budget 100 --families threshold peak multi" },
+  { args = "--config bench/configs/smoke.json --seed-set pilot --reps 1 --first-rep 0 --budget 100 --families ridge interaction" },
+  { args = "--config bench/configs/smoke.json --seed-set pilot --reps 1 --first-rep 0 --budget 100 --families offpca idiosyncratic shared" },
+]

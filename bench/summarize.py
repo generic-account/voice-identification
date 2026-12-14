@@ -9,7 +9,7 @@ from statistics import mean
 
 import numpy as np
 
-from .results import SEED_SETS, listener_key, read_rows, resume_key
+from .results import SEED_SETS, config_key, listener_key, read_rows, resume_key, session_budget
 
 BOOTSTRAPS = 2000
 TUNING_TRIALS = (100, 200)
@@ -43,38 +43,46 @@ def variants(row):
 
 
 def accuracy_rows(rows):
-    """Resolve pilot ceilings from the random baseline even when it is filtered out."""
-    ceilings = {}
+    """Join both ceilings before filtering strategies, including the archived pilot baseline."""
+    ceilings, raw_ceilings = {}, {}
     for row in rows:
-        for name in ("ceiling", "ceiling_pcs"):
+        key = listener_key(row)
+        for name, caps in (("ceiling", ceilings), ("ceiling_pcs", ceilings), ("ceiling_raw", raw_ceilings)):
             value = row.get(name)
             if finite(value):
-                key = listener_key(row)
-                ceilings[key] = max(value, ceilings.get(key, -math.inf))
+                caps[key] = max(value, caps.get(key, -math.inf))
     for row in rows:
-        cap = ceilings.get(listener_key(row))
+        key = listener_key(row)
+        cap = ceilings.get(key)
         spearman = row.get("spearman")
-        value = spearman / cap if row["family"] != "null" and finite(spearman) and cap else None
-        yield {**row, "accuracy": value, "shortlists": variants(row), "ceiling_pc": cap}
+        value = (spearman / cap if row["family"] != "null" and finite(spearman)
+                 and cap is not None and cap > 0 else None)
+        yield {**row, "accuracy": value, "shortlists": variants(row),
+               "ceiling_pc": cap, "ceiling_raw": raw_ceilings.get(key)}
 
 
-def per_family(rows):
-    scores = {family: average(row["accuracy"] for row in group)
+def per_family(rows, metric):
+    scores = {family: average(metric(row) for row in group)
               for family, group in sorted(group_by(rows, lambda row: row["family"]).items())}
     return {family: value for family, value in scores.items() if value is not None}
 
 
+def family_average(rows, metric):
+    return average(per_family(rows, metric).values())
+
+
 def score(rows):
-    family_scores = per_family(rows)
+    family_scores = per_family(rows, lambda row: row["accuracy"])
     accuracy = average(family_scores.values())
     worst = min(family_scores, key=family_scores.get, default=None)
     worst_score = family_scores.get(worst)
-    honesty = average(row.get("overconfidence") for row in rows if row["family"] == "null")
+    honesty = family_average((row for row in rows if row["family"] == "null"),
+                             lambda row: row.get("overconfidence"))
+    real = [row for row in rows if row["family"] != "null"]
     shortlists = {}
-    for name in dict.fromkeys(name for row in rows for name in row["shortlists"]):
-        metrics = [row["shortlists"].get(name, {}) for row in rows if row["family"] != "null"]
-        coverage = average(values.get("mode_coverage") for values in metrics)
-        regret = average(values.get("shortlist_regret") for values in metrics)
+    for name in sorted({name for row in rows for name in row["shortlists"]}):
+        coverage = family_average(real, lambda row: row["shortlists"].get(name, {}).get("mode_coverage"))
+        regret = family_average(real, lambda row: row["shortlists"].get(name, {}).get("shortlist_regret"))
         terms = (accuracy, worst_score, coverage, None if regret is None else 1 - regret)
         shortlists[name] = {
             "mode_coverage": coverage,
@@ -90,37 +98,38 @@ def interval(point, samples, count):
     return {"difference": float(point), "low": float(low), "high": float(high), "n": count}
 
 
-def paired_means(pairs, metric):
-    differences = []
-    for candidate, reference in pairs:
+def paired_family_bootstrap(pairs, metric):
+    """Use the same resampled listeners for both strategies within each family."""
+    groups = defaultdict(list)
+    for candidate, reference in sorted(pairs, key=lambda pair: listener_key(pair[0])):
         a, b = metric(candidate), metric(reference)
         if finite(a) and finite(b):
-            differences.append(a - b)
-    if not differences:
-        return None
-    values = np.array(differences)
-    rng = np.random.default_rng(0)
-    samples = rng.choice(values, size=(BOOTSTRAPS, len(values)), replace=True)
-    return interval(values.mean(), samples.mean(axis=1), len(values))
-
-
-def paired_accuracy(pairs):
-    """Resample matched listeners within each family, preserving equal family weights."""
-    groups = defaultdict(list)
-    for a, b in pairs:
-        if finite(a["accuracy"]) and finite(b["accuracy"]):
-            groups[a["family"]].append((a["accuracy"], b["accuracy"]))
-    if not groups:
-        return {}
+            groups[candidate["family"]].append((a, b))
     rng = np.random.default_rng(0)
     points, samples = [], []
     count = 0
-    for values in groups.values():
+    for _, values in sorted(groups.items()):
         values = np.array(values)
         count += len(values)
         points.append(values.mean(axis=0))
         indexes = rng.integers(len(values), size=(BOOTSTRAPS, len(values)))
         samples.append(values[indexes].mean(axis=1))
+    return points, samples, count
+
+
+def paired_means(pairs, metric):
+    points, samples, count = paired_family_bootstrap(pairs, metric)
+    if count:
+        a, b = np.mean(points, axis=0)
+        a_samples, b_samples = np.mean(samples, axis=0).T
+        return interval(a - b, a_samples - b_samples, count)
+    return None
+
+
+def paired_accuracy(pairs):
+    points, samples, count = paired_family_bootstrap(pairs, lambda row: row["accuracy"])
+    if not count:
+        return {}
     acc = np.mean(points, axis=0)
     worst = np.min(points, axis=0)
     acc_samples = np.mean(samples, axis=0)
@@ -130,19 +139,18 @@ def paired_accuracy(pairs):
 
 
 def paired_differences(rows, reference):
-    baseline = {listener_key(row): row for row in reference}
+    baseline = {(*listener_key(row), session_budget(row)): row for row in reference}
     pairs = []
     for row in rows:
-        other = baseline.get(listener_key(row))
-        if other is not None and (row.get("budget") == other.get("budget")
-                                  or None in (row.get("budget"), other.get("budget"))):
+        other = baseline.get((*listener_key(row), session_budget(row)))
+        if other is not None:
             pairs.append((row, other))
 
     result = paired_accuracy(pairs)
     honesty = paired_means(pairs, lambda row: row.get("overconfidence") if row["family"] == "null" else None)
     if honesty is not None:
         result["honesty"] = honesty
-    for name in dict.fromkeys(name for row in rows for name in row["shortlists"]):
+    for name in sorted({name for row in rows for name in row["shortlists"]}):
         for metric in ("mode_coverage", "shortlist_regret"):
             def value(row):
                 return row["shortlists"].get(name, {}).get(metric) if row["family"] != "null" else None
@@ -153,31 +161,34 @@ def paired_differences(rows, reference):
     return result
 
 
-def check_sessions(rows):
-    """A displayed strategy name must identify one config and one row per listener/checkpoint."""
-    configs, seen = {}, set()
+def check_sessions(rows, seed_set):
+    """Each reported seed set has a single budget and config per strategy name."""
+    budgets = {session_budget(row) for row in rows}
+    if len(budgets) > 1:
+        choices = ", ".join(map(str, sorted(budgets)))
+        raise ValueError(f"{seed_set} seed set has multiple session budgets ({choices}). Select one with --budget.")
+    configs = {}
     for row in rows:
         name = row["strategy"]
-        if "strategy_config" in row:
-            config = row["strategy_config"]
-            if configs.setdefault(name, config) != config:
-                raise ValueError(f"{name!r} identifies multiple configs in one seed set")
-        key = (*listener_key(row), name, row["trial"])
-        if key in seen:
-            raise ValueError(f"multiple results for {key}; use files with one session budget")
-        seen.add(key)
+        config = config_key(row)
+        previous = configs.setdefault(name, config)
+        if (previous is None) != (config is None):
+            raise ValueError(f"{seed_set} seed set has {name!r} rows both with and without strategy_config")
+        if previous != config:
+            raise ValueError(f"{name!r} identifies multiple configs in the {seed_set} seed set")
+    return budgets.pop()
 
 
-def summarize(rows, strategies=None, reference="random"):
-    unique = {resume_key(row): row for row in rows}
-    groups = group_by(accuracy_rows(unique.values()), lambda row: row.get("seed_set", "pilot"))
+def summarize(rows, strategies=None, reference="random", *, budget=None):
+    unique = {resume_key(row): row for row in rows if budget is None or session_budget(row) == budget}
+    groups = group_by(unique.values(), lambda row: row.get("seed_set", "pilot"))
     report, display = {}, {}
     for seed_set, group in sorted(groups.items()):
-        visible = [row for row in group if strategies is None or row["strategy"] in strategies]
-        if not visible:
+        if strategies is not None and not any(row["strategy"] in strategies for row in group):
             continue
-        names = {row["strategy"] for row in visible} | {reference}
-        check_sessions([row for row in group if row["strategy"] in names])
+        group_budget = check_sessions(group, seed_set)
+        group = list(accuracy_rows(group))
+        visible = [row for row in group if strategies is None or row["strategy"] in strategies]
         display[seed_set] = visible
         baseline = group_by((row for row in group if row["strategy"] == reference), lambda row: row["trial"])
         checkpoints = {}
@@ -201,7 +212,8 @@ def summarize(rows, strategies=None, reference="random"):
                         scores[variant] = mean((x, y))
                 if scores:
                     composite[name] = scores
-        report[seed_set] = {"reference": reference, "checkpoints": checkpoints, "tuning_composite": composite}
+        report[seed_set] = {"budget": group_budget, "reference": reference,
+                            "checkpoints": checkpoints, "tuning_composite": composite}
     return report, display
 
 
@@ -236,7 +248,8 @@ def print_report(report, display):
         trials = list(checkpoints)
         print(f"\n# Benchmark summary for {seed_set} seeds\n")
         sessions = {(*listener_key(row), row["strategy"]) for row in rows}
-        print(f"{len(sessions)} sessions across {len({listener_key(row) for row in rows})} listeners.")
+        print(f"{len(sessions)} sessions across {len({listener_key(row) for row in rows})} listeners "
+              f"with a budget of {card['budget']} comparisons.")
         by_strategy = group_by(rows, lambda row: row["strategy"])
         names = sorted(by_strategy)
 
@@ -244,7 +257,7 @@ def print_report(report, display):
             by_cell = group_by((row for row in rows if keep(row)), lambda row: (row["strategy"], row["trial"]))
             if any(finite(metric(row)) for group in by_cell.values() for row in group):
                 section(title, "Strategy", trials,
-                        [[name, *(average(metric(row) for row in by_cell[name, trial]) for trial in trials)]
+                        [[name, *(family_average(by_cell[name, trial], metric) for trial in trials)]
                          for name in names])
 
         section("Ranking accuracy as a share of the PCA ceiling", "Strategy", trials,
@@ -266,7 +279,7 @@ def print_report(report, display):
         if snrs:
             section(f"Accuracy by random-pair consistency at {trials[-1]} comparisons", "Strategy",
                     list(map(agreement, snrs)),
-                    [[name, *(average(per_family(snr_by_cell[name, snr]).values()) for snr in snrs)]
+                    [[name, *(family_average(snr_by_cell[name, snr], lambda row: row["accuracy"]) for snr in snrs)]
                      for name in names])
 
         listeners = {}
@@ -280,10 +293,12 @@ def print_report(report, display):
                                  average(row.get("ceiling_raw") for row in group)])
         if ceilings:
             section("Ceiling by family", "Family", ["PCA mean", "PCA min", "PCA max", "All inputs mean"], ceilings)
-        section("Seconds per session", "Strategy", ["Mean"],
-                [[name, average(row.get("seconds") for row in
-                                {listener_key(row): row for row in group}.values())]
-                 for name, group in sorted(by_strategy.items())])
+        timings = []
+        for name, group in sorted(by_strategy.items()):
+            sessions = {listener_key(row): row for row in group}.values()
+            timings.append([name, family_average(sessions, lambda row: row.get("seconds")),
+                            family_average(sessions, lambda row: row.get("ceiling_seconds"))])
+        section("Seconds per session", "Strategy", ["Comparison loop mean", "Ceiling calculation mean"], timings)
 
         for trial, checkpoint in checkpoints.items():
             scores = checkpoint["strategies"]
@@ -317,6 +332,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("paths", nargs="+", type=Path)
     parser.add_argument("--seed-set", choices=SEED_SETS)
+    parser.add_argument("--budget", type=int, help="select a session budget (archived pilot rows use 200)")
     parser.add_argument("--strategies", nargs="+")
     parser.add_argument("--reference", default="random")
     parser.add_argument("--json", action="store_true")
@@ -324,7 +340,7 @@ def main(argv=None):
     try:
         rows = (row for path in args.paths for row in read_rows(path)
                 if args.seed_set is None or row.get("seed_set", "pilot") == args.seed_set)
-        report, display = summarize(rows, args.strategies, args.reference)
+        report, display = summarize(rows, args.strategies, args.reference, budget=args.budget)
     except (OSError, ValueError) as error:
         parser.error(str(error))
     if not report:

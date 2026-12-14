@@ -79,7 +79,7 @@ def main(argv=None):
         parser.error(f"need first rep ≥ 0, reps and shards ≥ 1, and budget ≥ {CHECKPOINTS[0]}")
 
     try:
-        config = args.config.resolve().relative_to(Path.cwd())
+        config = args.config.resolve().relative_to(Path.cwd().resolve())
         load_strategies(config)
         root = Shard(args.first_rep, args.reps, tuple(dict.fromkeys(args.families)))
         shards = split_shards(root, args.shards, args.family_reps)
