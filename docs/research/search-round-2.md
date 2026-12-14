@@ -269,8 +269,9 @@ part at the short length. The grid profiles it jointly with L over (0.05, 0.2, 0
 frees it as one more share logit with the usual prior. `scales="single"` (default) is bit-identical
 to the previous model: 4 option sets × 105 votes on the real pool, and the pilot regression.
 
-Local check (tune reps 90–93, outside the round-3 range; budget 100; 160 listeners; reference the
-page model). These are paired differences with 95% bootstrap intervals:
+Local check (tune reps 90–93, all families, which the round-3 grid skips; budget 100; 160
+listeners; reference the page model; before the pair re-profile below). These are paired
+differences with 95% bootstrap intervals:
 
 | Variant | Accuracy (Spearman) | Shortlist regret | Liked areas (kNN-20) | Fine fraction, median |
 |---|---|---|---|---|
@@ -279,14 +280,63 @@ page model). These are paired differences with 95% bootstrap intervals:
 | ratio 6, both blocks | +0.009 [−0.007, +0.025] | +0.002 | −0.038 [−0.141, +0.067] | 0.05 |
 
 On multi and idiosyncratic alone (32 listeners), liked areas fall by 0.14–0.19, and the intervals
-exclude zero. This is the risk to check at 200. A refit costs 30–45% more:
+exclude zero. This is the risk to check at 200.
 
-| T | Single scale | Multi, ratio 3 | Multi3, ratio 3 |
-|---|---|---|---|
-| 100 | 0.87 s | 1.1–1.2 s | 1.3–1.7 s |
-| 200 | 3.0 s | 4.1–4.6 s | 4.7–5.4 s |
-| 400 | 16.0 s | 19.5–21.4 s | 22.6–23.5 s |
+**Pair re-profile (review fix).** The first version picked (length, fine) once, before nugget,
+split and scale moved, and the continuous stage cannot change the length. So EP could end on a pair
+that scored worse at the final settings. On the test pool with page-model options, it kept (0.35,
+0.40) at 10 votes (EP −6.916) where (1.4, 0.05) scored −6.901 at the same settings. Now, after
+nugget, split and scale, the pair is profiled again at those settings, and the rest again if it
+moved, up to 3 rounds. The stage always ends on a pair profile, so the pair handed on is the best of
+its 9 at the final settings (`test_multiscale_grid_hands_on_the_best_length_and_fine_pair`).
+`scale_ratio` is limited to (1, 100]. The budget-100 numbers above predate this fix.
 
-Sessions at 200 take 18 s (page model) and 22–23 s (multi). Config:
-`bench/configs/round3-multiscale-tune.{json,toml}` holds the page model plus ratio 3, ratio 6 and
-ratio 3 on the raw block only. It covers tune reps 40–71 (multi 40–167) in 6 tasks of about an hour each.
+Cost of one refit search (page-model options, real pool, select only as with the lag; a shared busy
+machine, so ±20%; in brackets, EP evaluations):
+
+| T | Single scale | Multi r3, before | Multi r3, now | Multi r6, before | Multi r6, now | Multi3 r3, before | Multi3 r3, now |
+|---|---|---|---|---|---|---|---|
+| 100 | 1.0 s (11) | 1.6 s (17) | 2.4 s (25) | 1.3 s (17) | 2.0 s (25) | 1.4 s (19) | 2.5 s (27) |
+| 200 | 2.4 s (11) | 3.8 s (17) | 8.6 s (38) | 4.3 s (17) | 6.9 s (25) | 5.7 s (19) | 10.4 s (35) |
+| 400 | 15.7 s (11) | 22.1 s (17) | 39.4 s (31) | 23.4 s (17) | 32.0 s (25) | 24.0 s (19) | 50.7 s (35) |
+
+When the pair holds, the re-profile costs 8 more EP fits. When it moves, the rest is profiled again
+too. In the four cases where it moved here (ratio 3 and multi3 at T = 200 and 400), it moved from
+(0.7, 0.05) to (1.4, 0.40): a long kernel with a large short share. That is the long-plus-short
+kernel the first version could not reach. On this vote stream ratio 6 stayed at (0.7, 0.05).
+
+Whole sessions at budget 200, re-timed after the fix on a c3-standard-8 spot VM (8 workers, 20
+sessions each, families of the largest task): page model 10.7 s, ratio 3 17.6 s, ratio 6 17.3 s,
+ratio 3 raw only 17.4 s. The largest task (1,280 sessions) then takes about 42 min there. The
+page model ran 1.7× slower on the local machine (18 s); Colab high-mem has not been timed against
+the VM. At the local speed the task takes about 70 min, and at 2× about 85 min. Both fit inside the
+4 h burst timeout.
+
+**Fixed-vote replay.** `python -m bench.replay_scales` runs one page-model session per listener.
+Each model then gets one cold refit on exactly those votes, with no lag, so the kernel is compared
+without changing which pairs were asked. On 16 multi listeners (tune reps 90–93, all 4 noise levels,
+budget 200, after the fix), the three variants matched the page model:
+- kNN-20 liked areas were identical for every listener (0.552 for all four models).
+- The spaced shortlist lost one area in one listener (−0.016).
+- Spearman changed by −0.0005 (ratio 3) and −0.002 (ratio 6), within ±0.03 per listener.
+- Calibration by distance to the compared voices was the same to within 0.002 bits of excess log
+  loss in every bin. The multi models were slightly more confident far from compared voices
+  (|p − 0.5| 0.072 vs 0.070 beyond 0.6 median distances), against 0.199 for the listener, and not
+  less confident.
+
+The fine share stayed at the 0.05 floor in most listeners; it went above 0.3 in 3 of 16 for ratio 3
+and 4 of 16 for ratio 6. So the kernel alone does not drop liked areas on these votes. If round 3
+still shows the budget-100 loss, it comes from the pairs the multi models ask for (modes and BALD
+read the posterior), not from how they rank voices given the same votes. Small sample: 16
+listeners, one family.
+
+**Config.** `bench/configs/round3-multiscale-tune.{json,toml}` holds the page model plus ratio 3,
+ratio 6, and ratio 3 on the raw block only. It covers tune reps 40–71 for nine families, and for
+multi 40–89 and 94–171 (128 reps, 4× oversampled), in 6 tasks. It skips 90–93, which the local check
+above used for these variants, and 0–39, which tuning rounds 1–4 used. Summarize it with
+`python -m bench.summarize … --reference mix-bald50-modes50-w40+ep-rawmix-lag18`; the default
+reference, `random`, is not in this grid, so the default gives no paired differences.
+
+**Reps in the round-3 grids.** `round3-topk-tune` uses tune reps 41–47 (multi 41–54).
+`round3-multiscale-tune` uses 40–71 (multi 40–89, 94–171). Their shared listeners (41–47, multi
+41–54) pair across the two grids through the page model, which both run.

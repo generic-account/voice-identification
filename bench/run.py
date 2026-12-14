@@ -152,6 +152,16 @@ def top_up(chosen, plain):
     return (list(chosen) + [int(i) for i in plain if i not in seen])[:SHORTLIST]
 
 
+def knn_shortlist(plain, k):
+    """Local maxima of the estimate among each voice's k nearest voices, best first."""
+    # Resolve equal means in plain-ranking order so ties on a plateau are reproducible.
+    position = np.empty(len(plain), dtype=int)
+    position[plain] = np.arange(len(plain))
+    neighbors = _state["neighbors"][:, :k]
+    maxima = (position[:, None] < position[neighbors]).all(axis=1)
+    return top_up(plain[maxima[plain]][:SHORTLIST], plain)
+
+
 def shortlist_variants(model, rng, legacy=None):
     """Use the same fitted posterior for each shortlist and a separate draw stream."""
     mean = model.posterior.mean
@@ -164,13 +174,8 @@ def shortlist_variants(model, rng, legacy=None):
             plain, distance, spacing * median, SHORTLIST)
         variants[f"spacing-{spacing}"] = top_up(chosen, plain)
 
-    # Resolve equal means in plain-ranking order so ties on a plateau are reproducible.
-    position = np.empty(len(plain), dtype=int)
-    position[plain] = np.arange(len(plain))
     for k in NEIGHBORS:
-        neighbors = _state["neighbors"][:, :k]
-        maxima = (position[:, None] < position[neighbors]).all(axis=1)
-        variants[f"knn-{k}"] = top_up(plain[maxima[plain]][:SHORTLIST], plain)
+        variants[f"knn-{k}"] = knn_shortlist(plain, k)
 
     root = model.prior_root()
     wins = np.bincount([model.posterior.sample(rng, root).argmax() for _ in range(64)],

@@ -167,7 +167,9 @@ Full log, tables and configs: `docs/research/search-round-2.md`; results in
 - Set up, not launched: a multi-scale Matern option (`scales="multi"`, Python only) and its tuning
   round, `bench/configs/round3-multiscale-tune.{json,toml}`. See "Round 3 setup" in
   `docs/research/search-round-2.md`. At budget 100 it lost liked areas on multi and idiosyncratic
-  tastes; check that first.
+  tastes; check that first. Since then the grid stage re-profiles (length, fine) after the other
+  settings, as the review asked. Summarize with `--reference mix-bald50-modes50-w40+ep-rawmix-lag18`.
+  `bench/replay_scales.py` compares single and multi scale on fixed votes.
 
 ## Next steps, in priority order
 Steps 1 and 2 below are done (see "Adaptive search"). Remaining:

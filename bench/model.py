@@ -61,7 +61,12 @@ neighbourhoods. A 160-listener local run at 100 comparisons could not separate "
 
 With multi-scale on, the grid stage profiles length jointly with the first fine fraction
 (9 evaluations instead of 3), since a short length alone otherwise wins before a
-long-plus-short kernel is tried. Further fine fractions get their own grid axis.
+long-plus-short kernel is tried. Further fine fractions get their own grid axis. The
+continuous stage cannot move the length, so after nugget, split and scale are profiled the
+(length, fine) pair is profiled again at those settings, and the rest again if it moved,
+up to PAIR_PROFILE_ROUNDS times; the stage always ends on a pair profile, so the pair
+handed on is the best on its grid at the final settings. scale_ratio is limited to
+(1, SCALE_RATIO_MAX].
 
 How a refit works when any option is on (`Model._refit_options`):
 
@@ -119,6 +124,8 @@ SPLITS = (0.25, 0.5, 0.75)           # share of the acoustic components on the P
 FINE_SHARES = (0.05, 0.2, 0.4)       # fraction of the Matern part at each shorter length
 SCALE_KINDS = {"single": 0, "multi": 1, "multi3": 2}   # number of shorter components
 FINE_NAMES = ("fine", "fine2")
+PAIR_PROFILE_ROUNDS = 3   # multi-scale grid stage: re-profiles of (length, fine) after the rest
+SCALE_RATIO_MAX = 100.0   # L / ratio^2 must stay a usable length (multi3 squares the ratio)
 INPUT_KINDS = re.compile(r"^(pc10|raw|pc10\+raw|rawpca[1-9][0-9]*)$")
 SHARE_BOUND = 4.0    # continuous stage: logits within +-4 of the grid optimum
 LENGTH_BOUND = 3.0   # log lengths within +-3 (a factor of 20)
@@ -785,8 +792,8 @@ class Model:
         if fine_inputs not in ("all", "raw"):
             raise ValueError(f"fine_inputs must be 'all' or 'raw', not {fine_inputs!r}")
         if (isinstance(scale_ratio, (bool, np.bool_)) or not isinstance(scale_ratio, Real)
-                or not np.isfinite(scale_ratio) or scale_ratio <= 1):
-            raise ValueError("scale_ratio must be a finite number above 1")
+                or not 1 < scale_ratio <= SCALE_RATIO_MAX):
+            raise ValueError(f"scale_ratio must be a number above 1 and at most {SCALE_RATIO_MAX:g}")
         if scales != "single":
             if family != "gp" or ard:
                 raise ValueError("multi-scale kernels apply to the gp family without ARD")
@@ -1159,13 +1166,29 @@ class Model:
                 # long-plus-short kernel can win over one short length.
                 lengths = [{**length, "fine": fine} for length in lengths for fine in FINE_SHARES]
             choice = best_on_axis(choice, lengths)
-            choice = best_on_axis(choice, [{"nugget": nugget} for nugget in NUGGETS])
-            for changes in self._extra_axes():
-                if "fine" not in changes[0]:
-                    choice = best_on_axis(choice, changes)
             lapses = self.options["lapses"] if self.options["lapse"] == "fit" else (choice["lapse"],)
-            choice = best_on_axis(choice, [dict(scale=s, lapse=float(lapse))
-                                          for s, lapse in product(SCALES, lapses)])
+
+            def profile_rest(choice):
+                choice = best_on_axis(choice, [{"nugget": nugget} for nugget in NUGGETS])
+                for changes in self._extra_axes():
+                    if "fine" not in changes[0]:
+                        choice = best_on_axis(choice, changes)
+                return best_on_axis(choice, [dict(scale=s, lapse=float(lapse))
+                                             for s, lapse in product(SCALES, lapses)])
+
+            choice = profile_rest(choice)
+            if self.fine_names:
+                # The pair was picked before the other settings moved, and the continuous
+                # stage cannot change length. Re-profile it at the updated settings until
+                # it holds, so the pair is the grid's best at the settings handed on.
+                for _ in range(PAIR_PROFILE_ROUNDS):
+                    pair = (choice["length"], choice["fine"])
+                    choice = best_on_axis(choice, lengths)
+                    if (choice["length"], choice["fine"]) == pair:
+                        break
+                    choice = profile_rest(choice)
+                else:
+                    choice = best_on_axis(choice, lengths)
             self._isotropic = {name: choice[name] for name in ("scale", "length", "nugget")}
             warm_start = modes[_key(choice)]
             evaluated.clear()

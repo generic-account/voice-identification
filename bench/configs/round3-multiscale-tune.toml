@@ -1,13 +1,18 @@
-# Round 3: multi-scale Matern on the page model. Tune reps 40-71 (multi 40-167, four times as many),
-# budget 200, all families, 4 noise levels; 416 listeners x 4 strategies = 6,656 sessions.
-# Measured locally at budget 200 (5 workers): page model 18.1 s per session, multi-scale 22.4-23.1 s;
-# the page model at 400 took 41 s per session on Colab high-mem (round2-rawmix-lag). Tasks hold
-# 1,024-1,280 sessions: about 50-60 min on 8 workers, about 80 min at a pessimistic 30 s per session.
+# Round 3: multi-scale Matern on the page model. Tune reps 40-71 (multi 40-89 and 94-171, four times
+# as many), budget 200, all families, 4 noise levels; 416 listeners x 4 strategies = 6,656 sessions.
+# Reps 90-93 are skipped: the local exploratory check of these variants used them (all families).
+# Tune reps 0-39 went to rounds 1-4 of search round 2; round3-topk-tune uses 41-47 (multi 41-54),
+# so those listeners are shared and pair across the two grids through the page model.
+# Summarize with --reference mix-bald50-modes50-w40+ep-rawmix-lag18 (the default, random, is not run).
+# Re-timed after the (length, fine) re-profile on a c3-standard-8 (8 workers, budget 200): page model
+# 10.7 s per session, multi-scale 17.3-17.6 s, so the largest task (1,280 sessions) takes about 42 min
+# there. Locally the page model took 1.7x as long (18.1 s); at that speed it is about 70 min, 85 at 2x.
+# Tasks hold 800-1,280 sessions.
 tasks = [
   { args = "--config bench/configs/round3-multiscale-tune.json --seed-set tune --reps 16 --first-rep 40 --budget 200 --families null monotone threshold peak" },
   { args = "--config bench/configs/round3-multiscale-tune.json --seed-set tune --reps 16 --first-rep 56 --budget 200 --families null monotone threshold peak" },
-  { args = "--config bench/configs/round3-multiscale-tune.json --seed-set tune --reps 64 --first-rep 40 --budget 200 --families multi" },
-  { args = "--config bench/configs/round3-multiscale-tune.json --seed-set tune --reps 64 --first-rep 104 --budget 200 --families multi" },
+  { args = "--config bench/configs/round3-multiscale-tune.json --seed-set tune --reps 50 --first-rep 40 --budget 200 --families multi" },
+  { args = "--config bench/configs/round3-multiscale-tune.json --seed-set tune --reps 78 --first-rep 94 --budget 200 --families multi" },
   { args = "--config bench/configs/round3-multiscale-tune.json --seed-set tune --reps 16 --first-rep 40 --budget 200 --families ridge interaction offpca idiosyncratic shared" },
   { args = "--config bench/configs/round3-multiscale-tune.json --seed-set tune --reps 16 --first-rep 56 --budget 200 --families ridge interaction offpca idiosyncratic shared" },
 ]

@@ -440,11 +440,56 @@ class PreferenceModelTests(unittest.TestCase):
             (dict(scales="multi", scale_ratio=1.0), "scale_ratio"),
             (dict(scales="multi", scale_ratio=True), "scale_ratio"),
             (dict(scales="multi", scale_ratio=np.inf), "scale_ratio"),
+            (dict(scales="multi", scale_ratio=np.nan), "scale_ratio"),
+            (dict(scales="multi", scale_ratio=0.5), "scale_ratio"),
+            (dict(scales="multi", scale_ratio=100.5), "scale_ratio"),
+            (dict(scales="multi3", scale_ratio=1e155), "scale_ratio"),
         ]:
             with self.subTest(**options), self.assertRaisesRegex(ValueError, message):
                 Model(self.kernels, "gp", **options)
         with self.assertRaisesRegex(ValueError, "gp family"):
             Model(self.kernels, "ideal", scales="multi")
+        # The largest allowed ratio still gives a finite kernel and a fit at L / ratio^2.
+        model = Model(self.kernels, "gp", scales="multi3", scale_ratio=100, learn_mix=True)
+        for comparison in comparisons(self.pcs, 10):
+            model.add(*comparison)
+        self.assertTrue(np.all(np.isfinite(model._unit(model.hyper))))
+        self.assert_valid_posterior(model)
+
+    def test_multiscale_grid_hands_on_the_best_length_and_fine_pair(self):
+        # Page-model options on 10 and 30 votes. Before the pair was re-profiled, the grid
+        # stage kept (0.35, 0.40) at 10 votes (EP -6.9164) and (0.7, 0.05) at 30 (-18.2631)
+        # while (1.4, 0.05) at the same final settings scored -6.9013 and -17.9435.
+        from bench.model import FINE_SHARES
+        for count in (10, 30):
+            with self.subTest(count=count):
+                model = Model(self.kernels, "gp", evidence="ep", inputs="pc10+raw", learn_mix=True,
+                              scales="multi")
+                handed_on = []
+                original = model._continuous_candidates
+
+                def capture(data, base, *rest):
+                    handed_on.append(dict(base))
+                    return original(data, base, *rest)
+
+                votes = comparisons(self.pcs, count)
+                f, s, choices = map(np.asarray, zip(*votes))
+                y = np.where(choices, 1.0, -1.0)
+                with patch.object(model, "_continuous_candidates", capture):
+                    model._refit_options(f, s, y, select_only=True)
+                base = handed_on[-1]
+                data = _Data(f, s, y)
+
+                def ep(hyper):
+                    Kg = hyper["scale"] ** 2 * data.sandwich(model._unit(hyper, data.index))
+                    fit = _fit_mode(Kg, data.y, None, hyper["lapse"], fast=True)
+                    return model._refit_score(Kg, data.y, hyper["lapse"], fit)
+
+                scores = {(length, fine): ep({**base, "length": length, "fine": fine})
+                          for length in self.kernels.lengths for fine in FINE_SHARES}
+                self.assertEqual(max(scores, key=scores.get), (base["length"], base["fine"]))
+                self.assertEqual((base["length"], base["fine"]), (1.4, 0.05))
+                self.assertEqual(model.evidence_fallbacks, 0)
 
     def test_multiscale_unit_kernel_splits_the_matern_part(self):
         model = Model(self.kernels, "gp", inputs="pc10+raw", scales="multi3", scale_ratio=2.0)
