@@ -1,0 +1,8 @@
+tasks = [
+  { args = "--config bench/configs/round2-tune4-upgrades.json --seed-set tune --reps 2 --first-rep 32 --budget 200 --families null" },
+  { args = "--config bench/configs/round2-tune4-upgrades.json --seed-set tune --reps 2 --first-rep 32 --budget 200 --families monotone" },
+  { args = "--config bench/configs/round2-tune4-upgrades.json --seed-set tune --reps 2 --first-rep 32 --budget 200 --families threshold" },
+  { args = "--config bench/configs/round2-tune4-upgrades.json --seed-set tune --reps 2 --first-rep 32 --budget 200 --families peak" },
+  { args = "--config bench/configs/round2-tune4-upgrades.json --seed-set tune --reps 2 --first-rep 32 --budget 200 --families multi" },
+  { args = "--config bench/configs/round2-tune4-upgrades.json --seed-set tune --reps 2 --first-rep 34 --budget 200 --families multi" },
+]
