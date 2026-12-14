@@ -1,6 +1,8 @@
 import { nextPair } from "./pairs.mjs";
 import { createExplorer } from "./explorer.mjs";
-import { parseShortlist, renderPreferences, renderShortlist, shortlistLink } from "./preferences.mjs";
+import {
+  availableVoices, parseShortlist, renderPreferences, renderShortlist, shortlistLink, voiceName,
+} from "./preferences.mjs";
 
 const storageKey = "voice-reference-us-female-session-v1";
 const byId = (id) => document.getElementById(id);
@@ -17,20 +19,22 @@ const emptySession = () => ({
   votes: [], bookmarks: [], accent_exclusions: [],
 });
 
+function normalizeSession(saved) {
+  if (saved?.schema_version !== 1 || typeof saved.seed !== "string" || !Array.isArray(saved.votes)) {
+    return null;
+  }
+  return {
+    schema_version: 1, seed: saved.seed,
+    playlist: Object.hasOwn(labels, saved.playlist) ? saved.playlist : "mixed",
+    votes: saved.votes, bookmarks: Array.isArray(saved.bookmarks) ? saved.bookmarks : [],
+    accent_exclusions: Array.isArray(saved.accent_exclusions) ? saved.accent_exclusions : [],
+  };
+}
+
 function loadSession() {
   try {
     const raw = localStorage.getItem(storageKey);
-    if (!raw) return emptySession();
-    const saved = JSON.parse(raw);
-    if (saved.schema_version === 1 && typeof saved.seed === "string" &&
-        Array.isArray(saved.votes) && Array.isArray(saved.bookmarks)) {
-      return {
-        schema_version: saved.schema_version, seed: saved.seed,
-        playlist: Object.hasOwn(labels, saved.playlist) ? saved.playlist : "mixed",
-        votes: saved.votes, bookmarks: saved.bookmarks,
-        accent_exclusions: Array.isArray(saved.accent_exclusions) ? saved.accent_exclusions : [],
-      };
-    }
+    if (raw) return normalizeSession(JSON.parse(raw)) ?? emptySession();
   } catch {
     storageUnavailable = true;
   }
@@ -41,8 +45,30 @@ const session = loadSession();
 task.value = session.playlist;
 
 function showStatus(message = "") {
-  status.textContent = [message, storageUnavailable ? "Browser storage is unavailable. Export to keep this session." : ""]
+  status.textContent = [message, storageUnavailable ? "Browser storage is unavailable." : ""]
     .filter(Boolean).join(" ");
+}
+
+// The local server keeps a backup copy. On a static host the request fails quietly.
+function backup() {
+  fetch("session", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(session),
+  }).catch(() => {});
+}
+
+// Restore the server's copy when it holds more votes, e.g. after site data was cleared.
+async function restoreBackup() {
+  try {
+    const response = await fetch("session", { cache: "no-store" });
+    if (response.status !== 200) return;
+    const saved = normalizeSession(await response.json());
+    if (saved && saved.votes.length > session.votes.length) {
+      Object.assign(session, saved);
+      task.value = session.playlist;
+    }
+  } catch {
+    // No backup is available; keep the browser's copy.
+  }
 }
 
 function persist() {
@@ -51,6 +77,7 @@ function persist() {
   } catch {
     storageUnavailable = true;
   }
+  backup();
 }
 
 function stopPlayback() {
@@ -94,31 +121,57 @@ function renderBookmarks() {
   list.replaceChildren();
   byId("bookmarks").hidden = session.bookmarks.length === 0;
   byId("bookmark-count").textContent = session.bookmarks.length || "";
-  for (const bookmark of session.bookmarks) {
+  const available = availableVoices(clips, { accent_exclusions: [], playlist: "mixed" });
+  session.bookmarks.forEach((bookmark, index) => {
     const item = document.createElement("li");
-    const description = document.createElement("span");
-    const controls = document.createElement("div");
-    const title = `${labels[bookmark.task]} · sentence ${bookmark.sentence}`;
-    description.textContent = title;
+    const number = document.createElement("span");
+    number.className = "rank-number";
+    number.textContent = index + 1;
+    const name = document.createElement("strong");
+    name.textContent = voiceName(bookmark.voice);
+    // Play the starred clip, or another clip of the same voice if that one is gone.
+    const clip = clips.find(entry => entry.id === bookmark.id) ?? available.get(bookmark.voice);
     const button = document.createElement("button");
-    button.textContent = "Play saved clip";
-    button.setAttribute("aria-label", `Play saved clip from ${title}`);
-    button.disabled = !clips.some(clip => clip.id === bookmark.id);
-    button.onclick = () => play(bookmark, button, button, "Play saved clip");
+    button.textContent = "Play";
+    button.setAttribute("aria-label", `Play ${name.textContent}`);
+    button.disabled = !clip;
+    if (clip) button.onclick = () => play(clip, button, button, "Play");
     const remove = document.createElement("button");
-    remove.textContent = "Remove";
-    remove.setAttribute("aria-label", `Remove bookmark from ${title}`);
+    remove.className = "link";
+    remove.textContent = "Unstar";
+    remove.setAttribute("aria-label", `Unstar ${name.textContent}`);
     remove.onclick = () => {
       stopPlayback();
-      session.bookmarks = session.bookmarks.filter(entry => entry.voice !== bookmark.voice);
-      persist();
-      renderBookmarks();
-      updatePreferences();
+      toggleStar(bookmark);
     };
-    controls.append(button, remove);
-    item.append(description, controls);
+    item.append(number, name, button, remove);
     list.append(item);
+  });
+}
+
+const isStarred = voice => session.bookmarks.some(entry => entry.voice === voice);
+
+function toggleStar(clip) {
+  if (isStarred(clip.voice)) {
+    session.bookmarks = session.bookmarks.filter(entry => entry.voice !== clip.voice);
+  } else {
+    session.bookmarks.push({
+      id: clip.id, voice: clip.voice, task: clip.task, sentence: clip.sentence,
+      timestamp: new Date().toISOString(),
+    });
   }
+  persist();
+  renderBookmarks();
+  if (pair) for (const side of ["a", "b"]) showStar(side);
+  updatePreferences();
+}
+
+function showStar(side) {
+  const button = document.querySelector(`[data-side="${side}"] .star`);
+  const on = isStarred(pair[side].voice);
+  button.textContent = on ? "★ Starred" : "☆ Star";
+  button.setAttribute("aria-pressed", String(on));
+  button.setAttribute("aria-label", `Star voice ${side.toUpperCase()}`);
 }
 
 let explorer = null;
@@ -185,6 +238,8 @@ function renderPair(announcement = "") {
     label.textContent = idle;
     button.setAttribute("aria-pressed", "false");
     button.onclick = () => play(clip, button, label, idle, progress);
+    card.querySelector(".star").onclick = () => toggleStar(clip);
+    showStar(side);
     card.querySelector(".accent").onclick = () => {
       session.accent_exclusions.push({ voice: clip.voice, clip: clip.id, timestamp: new Date().toISOString() });
       persist();
@@ -255,8 +310,12 @@ try {
     byId("listening").hidden = true;
     byId("playlist-control").hidden = true;
     byId("shared").hidden = false;
-    renderShortlist(clips, features, shared, play);
+    byId("shared-ranked").hidden = shared.ranked.length === 0;
+    byId("shared-starred").hidden = shared.starred.length === 0;
+    renderShortlist(clips, features, shared.ranked, play);
+    renderShortlist(clips, features, shared.starred, play, "shared-starred-list");
   } else {
+    await restoreBackup();
     task.disabled = false;
     persist();
     renderPair();

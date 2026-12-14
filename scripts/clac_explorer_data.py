@@ -1,9 +1,14 @@
-"""Export study voices, PCA projections, and raw measurements for the browser explorer.
+"""Export study voices for the browser: explorer axes and the listener's clip catalog.
+
+voices.json holds PCA projections and raw measurements for the explorer.
+clips.json lists every aligned sentence of every accepted reading as a listening
+clip, cut from the CLAC ZIP by the server on request.
 
 Each projection is fit exactly as in clac_study_report.py (same training split
 and seed), then applied to every voice's full passage readings.
 """
 import argparse
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -32,7 +37,7 @@ BASES = {
     "F3amplitudeLogRelF0": "F3 level re F0", "loudness": "Loudness", "jitterLocal": "Jitter",
     "shimmerLocaldB": "Shimmer", "HNRdBACF": "Harmonics-to-noise", "logRelF0-H1-H2": "H1–H2",
     "logRelF0-H1-A3": "H1–A3", "alphaRatio": "Alpha ratio", "hammarbergIndex": "Hammarberg index",
-    "slope": "Spectral slope", "spectralFlux": "Spectral flux", "mfcc": "MFCC",
+    "slope": "Slope", "spectralFlux": "Spectral flux", "mfcc": "MFCC",
 }
 STATS = {
     "amean": "mean", "stddevNorm": "variation", "percentile20.0": "20th percentile",
@@ -48,9 +53,9 @@ SPECIAL = {
     "loudnessPeaksPerSec": "Loudness peaks per second",
     "VoicedSegmentsPerSec": "Voiced segments per second",
     "MeanVoicedSegmentLengthSec": "Voiced segment length, mean (s)",
-    "StddevVoicedSegmentLengthSec": "Voiced segment length, variation (s)",
+    "StddevVoicedSegmentLengthSec": "Voiced segment length, SD (s)",
     "MeanUnvoicedSegmentLength": "Unvoiced segment length, mean (s)",
-    "StddevUnvoicedSegmentLength": "Unvoiced segment length, variation (s)",
+    "StddevUnvoicedSegmentLength": "Unvoiced segment length, SD (s)",
     "equivalentSoundLevel_dBp": "Equivalent sound level (dB)",
 }
 # Pitch levels are shown in Hz; pitch ranges and slopes stay in semitones.
@@ -68,8 +73,8 @@ def describe(feature):
     number = ""
     if base.startswith("mfcc"):
         number, base = base[4:], "mfcc"
-    elif base.startswith("slope"):
-        number, base = base[5:].replace("-", "–") + " Hz", "slope"
+    elif slope := re.fullmatch(r"slope(U?V)(\d+)-(\d+)", base):
+        voicing, number, base = slope[1], f"{slope[2]}–{slope[3]} Hz", "slope"
     name = " ".join(part for part in (BASES.get(base, base), number) if part)
     if voicing:
         name += ", unvoiced" if voicing == "UV" else ", voiced"
@@ -99,6 +104,7 @@ def main():
     parser.add_argument("--input", type=Path, default=Path("data/clac-study"))
     parser.add_argument("--paper", type=Path, default=Path("data/clac-paper.pdf"))
     parser.add_argument("--output", type=Path, default=Path("data/explorer/voices.json"))
+    parser.add_argument("--clips", type=Path, default=Path("data/explorer/clips.json"))
     parser.add_argument("--seed", type=int, default=71)
     args = parser.parse_args()
 
@@ -150,7 +156,10 @@ def main():
 
     table = pd.DataFrame(columns)
     prompts = read_prompts(args.paper)
+    # Same script fingerprint as clac_prepare.py, so prepared and study clips group together.
+    scripts = {task: hashlib.sha256("\n".join(prompts[task]).encode()).hexdigest() for task in TASKS}
     voices = []
+    clips = []
     for path in sorted((args.input / "speakers").glob("*.json")):
         record = json.loads(path.read_text())
         speaker = record["speaker"]
@@ -161,6 +170,15 @@ def main():
                 continue
             entry["values"][task] = [rounded(v) for v in table.loc[(speaker, task)].to_numpy()]
             sentences = reading["sentences"]
+            for number, span in sorted(sentences.items(), key=lambda item: int(item[0])):
+                identity = ["clac-study", speaker, task, scripts[task], int(number), span["start"], span["end"]]
+                clips.append({
+                    "id": "clac:" + hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:24],
+                    "voice": f"clac:{speaker}", "task": task, "sentence": int(number),
+                    "gender": "female", "script": scripts[task], "text": prompts[task][int(number) - 1],
+                    "duration": round(span["end"] - span["start"], 3),
+                    "url": f"audio/{task}/{speaker}.wav?start={span['start']}&end={span['end']}",
+                })
             number = str(PREFERRED_SENTENCE[task])
             if number not in sentences and sentences:
                 number = min(sentences, key=lambda n: abs(int(n) - PREFERRED_SENTENCE[task]))
@@ -177,12 +195,18 @@ def main():
         "sentences": {task: {str(i): text for i, text in enumerate(prompts[task], start=1)} for task in TASKS},
         "axes": axes, "voices": voices,
     }
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    staging = args.output.with_suffix(".json.part")
-    staging.write_text(json.dumps(output, separators=(",", ":"), allow_nan=False), encoding="utf-8")
-    staging.replace(args.output)
+    write(args.output, output)
+    write(args.clips, {"schema_version": 1, "source": "CLAC study alignments", "clips": clips})
     print(f"{len(voices)} voices, {len(axes)} axes -> {args.output} "
           f"({args.output.stat().st_size / 1e6:.1f} MB)")
+    print(f"{len(clips)} listening clips -> {args.clips} ({args.clips.stat().st_size / 1e6:.1f} MB)")
+
+
+def write(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    staging = path.with_suffix(".json.part")
+    staging.write_text(json.dumps(data, separators=(",", ":"), allow_nan=False), encoding="utf-8")
+    staging.replace(path)
 
 
 if __name__ == "__main__":

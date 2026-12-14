@@ -8,6 +8,7 @@ from io import BytesIO
 import json
 from pathlib import Path
 import re
+from datetime import datetime, timezone
 from threading import Lock
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 import wave
@@ -26,7 +27,12 @@ def is_asset(path):
     return file.suffix in ASSET_SUFFIXES and file.is_file()
 
 
-def catalog(prepared):
+def catalog(prepared, study_clips):
+    """Listening clips: prepared files on disk, plus study sentences cut from the ZIP.
+
+    A prepared clip wins over a study clip for the same voice and sentence, so
+    votes recorded against prepared clip IDs keep pointing at the same audio.
+    """
     manifest = prepared / "readings.jsonl"
     clips_root = prepared / "clips"
     clips = {}
@@ -55,6 +61,13 @@ def catalog(prepared):
                     "duration": round(sentence["end"] - sentence["start"], 3),
                     "url": "clips/" + quote(relative.as_posix()),
                 }
+    if study_clips.is_file():
+        study = json.loads(study_clips.read_text(encoding="utf-8"))
+        if study["schema_version"] == 1:
+            prepared_keys = {(clip["voice"], clip["task"], clip["sentence"]) for clip in clips.values()}
+            for clip in study["clips"]:
+                if (clip["voice"], clip["task"], clip["sentence"]) not in prepared_keys:
+                    clips[clip["id"]] = clip
     groups = defaultdict(set)
     for clip in clips.values():
         groups[(clip["task"], clip["script"], clip["sentence"])].add(clip["voice"])
@@ -104,9 +117,46 @@ class Archive:
         return output.getvalue()
 
 
+MAX_SESSION_BYTES = 5_000_000
+
+
+class SessionStore:
+    """Local backup of the browser session, written after every change.
+
+    A session with fewer votes than the saved one never silently replaces it:
+    the saved copy is archived first, with a timestamp.
+    """
+
+    def __init__(self, folder):
+        self.path = folder / "session.json"
+        self.lock = Lock()
+
+    def read(self):
+        return self.path.read_bytes() if self.path.is_file() else None
+
+    def write(self, session):
+        with self.lock:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            if self.path.is_file():
+                saved = json.loads(self.path.read_text(encoding="utf-8"))
+                if len(session["votes"]) < len(saved.get("votes", [])):
+                    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+                    self.path.replace(self.path.with_name(f"session-{stamp}.json"))
+            staging = self.path.with_suffix(".json.part")
+            staging.write_text(json.dumps(session), encoding="utf-8")
+            staging.replace(self.path)
+
+
+def valid_session(session):
+    return (isinstance(session, dict) and session.get("schema_version") == 1
+            and isinstance(session.get("seed"), str) and isinstance(session.get("votes"), list))
+
+
 class ListenerHandler(SimpleHTTPRequestHandler):
-    def __init__(self, *args, prepared, explorer, archive, **kwargs):
+    def __init__(self, *args, prepared, explorer, study_clips, archive, sessions, **kwargs):
+        self.sessions = sessions
         self.prepared = prepared
+        self.study_clips = study_clips
         self.explorer = explorer
         self.archive = archive
         super().__init__(*args, directory=WEB, **kwargs)
@@ -119,12 +169,45 @@ class ListenerHandler(SimpleHTTPRequestHandler):
         self.end_headers()
         return BytesIO(data)
 
+    def do_POST(self):
+        if unquote(urlsplit(self.path).path) != "/session":
+            self.send_error(404)
+            return
+        # Only this page may save: JSON bodies need a CORS preflight, which this server never grants,
+        # and a browser's Origin header must name this server.
+        origin = self.headers.get("Origin")
+        if (self.headers.get_content_type() != "application/json"
+                or (origin and origin != f"http://{self.headers.get('Host')}")):
+            self.send_error(403)
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= MAX_SESSION_BYTES:
+                raise ValueError("bad length")
+            session = json.loads(self.rfile.read(length))
+            if not valid_session(session):
+                raise ValueError("not a listener session")
+            self.sessions.write(session)
+        except (ValueError, OSError) as error:
+            self.log_error("Cannot save session: %s", error)
+            self.send_error(400, "Invalid session")
+            return
+        self.send_response(204)
+        self.end_headers()
+
     def send_head(self):
         url = urlsplit(self.path)
         path = unquote(url.path)
+        if path == "/session":
+            data = self.sessions.read()
+            if data is None:  # no backup yet: not an error
+                self.send_response(204)
+                self.end_headers()
+                return None
+            return self.send_bytes(data, "application/json")
         if path == "/catalog.json":
             try:
-                data = json.dumps(catalog(self.prepared)).encode()
+                data = json.dumps(catalog(self.prepared, self.study_clips)).encode()
             except (OSError, ValueError, KeyError) as error:
                 self.log_error("Cannot read catalog: %s", error)
                 self.send_error(500, "Could not read the prepared catalog")
@@ -167,11 +250,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--prepared", type=Path, default=Path("data/prepared"))
     parser.add_argument("--explorer", type=Path, default=Path("data/explorer/voices.json"))
+    parser.add_argument("--study-clips", type=Path, default=Path("data/explorer/clips.json"))
     parser.add_argument("--archive", type=Path, default=Path("data/CLAC-Dataset.zip"))
+    parser.add_argument("--sessions", type=Path, default=Path("data/sessions"))
     parser.add_argument("--port", type=int, default=8765)
     args = parser.parse_args()
     handler = partial(ListenerHandler, prepared=args.prepared.resolve(),
-                      explorer=args.explorer.resolve(), archive=Archive(args.archive.resolve()))
+                      explorer=args.explorer.resolve(), study_clips=args.study_clips.resolve(),
+                      archive=Archive(args.archive.resolve()),
+                      sessions=SessionStore(args.sessions.resolve()))
     with ThreadingHTTPServer(("127.0.0.1", args.port), handler) as server:
         print(f"Open http://127.0.0.1:{server.server_port}", flush=True)
         try:

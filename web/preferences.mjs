@@ -46,12 +46,12 @@ function el(tag, text, className) {
   return node;
 }
 
-function voiceName(id) {
+export function voiceName(id) {
   const number = /^clac:spk(\d+)$/.exec(id)?.[1];
   return number ? `Voice ${number}` : id;
 }
 
-function availableVoices(clips, session) {
+export function availableVoices(clips, session) {
   const excluded = new Set(session.accent_exclusions.map(entry => entry.voice));
   const available = new Map();
   for (const clip of clips) {
@@ -70,27 +70,32 @@ function availableVoices(clips, session) {
 const shortlistSize = 10;
 const rankingListSize = 10;
 const shortlistKey = "shortlist";
+const starredKey = "starred";
+const shortId = voice => encodeURIComponent(voice.replace(/^clac:/, ""));
+const fullId = id => (id.includes(":") ? id : `clac:${id}`);
 
 // Links carry voice IDs only, never votes. CLAC IDs drop their prefix to stay short.
 export function shortlistLink(clips, session) {
   const ranked = rankVoices(session.votes, availableVoices(clips, session));
-  if (!ranked.length) return "";
-  const ids = ranked.slice(0, shortlistSize).map(row => row.voice.replace(/^clac:/, ""));
+  const starred = session.bookmarks.map(bookmark => bookmark.voice);
+  if (!ranked.length && !starred.length) return "";
+  const parts = [`${shortlistKey}=${ranked.slice(0, shortlistSize).map(row => shortId(row.voice)).join(",")}`];
+  if (starred.length) parts.push(`${starredKey}=${starred.map(shortId).join(",")}`);
   const url = new URL(location.href);
-  url.hash = `${shortlistKey}=${ids.map(encodeURIComponent).join(",")}`;
+  url.hash = parts.join("&");
   return url.href;
 }
 
 export function parseShortlist(hash) {
   const params = new URLSearchParams(hash.replace(/^#/, ""));
   if (!params.has(shortlistKey)) return null;
-  return params.get(shortlistKey).split(",").filter(Boolean)
-    .map(id => (id.includes(":") ? id : `clac:${id}`));
+  const ids = key => (params.get(key) ?? "").split(",").filter(Boolean).map(fullId);
+  return { ranked: ids(shortlistKey), starred: ids(starredKey) };
 }
 
-export function renderShortlist(clips, features, voices, playClip) {
+export function renderShortlist(clips, features, voices, playClip, listId = "shortlist-list") {
   const available = availableVoices(clips, { accent_exclusions: [], playlist: "mixed" });
-  const list = document.getElementById("shortlist-list");
+  const list = document.getElementById(listId);
   list.replaceChildren();
   voices.forEach((voice, index) => {
     const item = el("li");
@@ -143,7 +148,7 @@ export function renderPreferences(clips, features, session, playClip) {
   fill("ranking-low", ranked.slice(count - lowest).reverse());
   document.getElementById("ranking-lists").hidden = count === 0;
   document.getElementById("empty-ranking").hidden = count > 0;
-  document.getElementById("share-link").disabled = count === 0;
+  document.getElementById("share-link").disabled = count === 0 && session.bookmarks.length === 0;
 
   return ranked;
 }
