@@ -142,7 +142,34 @@ with a fixed lapse. The best combinations are:
 
 ### Tuning round 4 (tune reps 32–33, multi 32–39)
 The top three rules each run on EP with: lapse 0.1, ARD, learn_mix, BMA, PC+raw inputs, and
-additive kernels. This round is queued on Colab.
+additive kernels. Results: `data/bench/round2/tune4.jsonl` (GCE half `tune4a`, Colab half
+`tune4b`), summary `tune4-summary.json`. Composite is the mean over shortlist variants at 100
+and 200 comparisons.
+
+| Model option | mv-f0.3-b2 | mix-bald50-modes50-w40 | tt-b0.5-e0.15-cov | Mean | vs EP |
+|---|---|---|---|---|---|
+| EP | 0.650 | 0.684 | 0.672 | 0.669 | |
+| PC+raw inputs | 0.687 | 0.682 | 0.698 | 0.689 | +0.020 |
+| learn_mix | 0.648 | 0.698 | 0.684 | 0.677 | +0.008 |
+| ARD | 0.687 | 0.670 | 0.655 | 0.671 | +0.002 |
+| BMA | 0.690 | 0.674 | 0.641 | 0.668 | 0.000 |
+| additive | 0.655 | 0.685 | 0.659 | 0.666 | −0.003 |
+| lapse 0.1 | 0.664 | 0.663 | 0.651 | 0.659 | −0.010 |
+
+Random scored 0.640. The EP baseline for mv-f0.3-b2 fell from 0.677 in round 3 to 0.650 on these
+seeds, so single-cell differences of about 0.02 are within noise. Raw inputs are the only option
+that helps every rule on average, at no extra cost. Accuracy at 200 rises from 0.81–0.85 to
+0.88–0.92, mostly on off-PCA tastes (0.81–0.91 to 1.08–1.14 of the PC ceiling). Liked areas
+found (spacing-0.6 coverage) drops with two of the three rules, though: mix 0.58 to 0.47, mv
+0.61 to 0.54. learn_mix gives the best coverage (mix rule, 0.75) and halves session time, but it
+lowers accuracy on several families for the mix rule. Both carry into the final comparison,
+with their combination.
+
+### Final comparison (confirm seeds, budget 400)
+`bench/configs/round2-final.json`: the three finalists on EP, each with PC+raw inputs; mix and tt
+with learn_mix and with raw+learn_mix; mv on EP and tt with raw inputs, each with `refit_lag` 18,
+to measure the browser's delayed refits; and random. All 10 families, 4 noise levels, confirm
+reps 0–5, in three Colab shards (`round2-final-{a,b,c}.toml`).
 
 ### Delayed refit application
 

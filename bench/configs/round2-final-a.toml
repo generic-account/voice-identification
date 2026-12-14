@@ -1,0 +1,9 @@
+tasks = [
+  { args = "--config bench/configs/round2-final.json --seed-set confirm --reps 3 --first-rep 0 --budget 400 --families null" },
+  { args = "--config bench/configs/round2-final.json --seed-set confirm --reps 3 --first-rep 3 --budget 400 --families monotone" },
+  { args = "--config bench/configs/round2-final.json --seed-set confirm --reps 3 --first-rep 0 --budget 400 --families peak" },
+  { args = "--config bench/configs/round2-final.json --seed-set confirm --reps 3 --first-rep 3 --budget 400 --families multi" },
+  { args = "--config bench/configs/round2-final.json --seed-set confirm --reps 3 --first-rep 0 --budget 400 --families interaction" },
+  { args = "--config bench/configs/round2-final.json --seed-set confirm --reps 3 --first-rep 3 --budget 400 --families offpca" },
+  { args = "--config bench/configs/round2-final.json --seed-set confirm --reps 3 --first-rep 0 --budget 400 --families shared" },
+]
