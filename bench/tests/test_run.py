@@ -5,6 +5,7 @@ import io
 import json
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -164,6 +165,22 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(first["seed_set"], "confirm")
         self.assertTrue(np.isfinite(first["ceiling_raw"]))
         self.assertTrue(all("mode_coverage" in item for item in first["shortlists"].values()))
+
+    def test_separate_taste_pool_preserves_model_inputs_and_requires_ordered_ids(self):
+        taste = replace(self.pool, pcs=-self.pool.pcs, raw=-self.pool.raw)
+        job = ("monotone", 0, 0, STRATEGIES["gp-bald"], 10, "tune", False)
+        with (patch.dict(run._state), patch.dict(os.environ, BENCH_TASTE_VOICES="taste.json"),
+              patch.object(run, "load_pool", side_effect=[self.pool, taste]),
+              patch.object(run, "make_listener", wraps=run.make_listener) as make_listener):
+            run.setup()
+            run.session(job)
+            self.assertIs(make_listener.call_args.args[2], taste)
+            self.assertIs(run._state["pool"], self.pool)
+        reversed_ids = replace(taste, ids=taste.ids[::-1])
+        with (patch.dict(os.environ, BENCH_TASTE_VOICES="taste.json"),
+              patch.object(run, "load_pool", side_effect=[self.pool, reversed_ids])):
+            with self.assertRaisesRegex(ValueError, "identical ordered voice IDs"):
+                run.load_pools()
 
     def test_oracle_scores_one_mode_against_utility_at_the_checkpoint(self):
         utility = np.arange(len(self.pool.ids), dtype=float)

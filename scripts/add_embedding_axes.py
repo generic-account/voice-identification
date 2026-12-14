@@ -60,14 +60,17 @@ def add_embedding_axes(data, embeddings):
     return result
 
 
-def load_embeddings(folder, components=None):
+def load_embeddings(folder, components=None, method="nap"):
+    # NAP leaks less recording signal than the regression residual on every descriptor in the
+    # tuned probes (docs/research/embeddings.md); the residual even raises sample-rate leakage.
     loaded = []
     for stem, key, name, group in EMBEDDINGS:
         with np.load(folder / f"{stem}-cleaned.npz") as archive:
-            matrix = archive["embeddings"]
+            matrix = archive["nap"] if method == "nap" else archive["embeddings"]
             if components is not None:
                 matrix = matrix[:, :components]
-            loaded.append((key, name, group, str(archive["method"]), archive["voice_ids"], matrix))
+            label = f"nap-{int(archive['nap_k'])}" if method == "nap" else str(archive["method"])
+            loaded.append((key, name, group, label, archive["voice_ids"], matrix))
     return loaded
 
 
@@ -77,11 +80,13 @@ def main():
     parser.add_argument("--embeddings", type=Path, default=Path("data/embeddings"))
     parser.add_argument("--output", type=Path, default=Path("data/explorer/voices-emb.json"))
     parser.add_argument("--components", type=int, help="keep only the first N components")
+    parser.add_argument("--method", choices=("nap", "residual"), default="nap",
+                        help="which recording cleaning to use (default: nap)")
     args = parser.parse_args()
     if args.output.resolve() == args.voices.resolve():
         parser.error("write to a new file; voices.json stays as it is")
     data = json.loads(args.voices.read_text(encoding="utf-8"))
-    result = add_embedding_axes(data, load_embeddings(args.embeddings, args.components))
+    result = add_embedding_axes(data, load_embeddings(args.embeddings, args.components, args.method))
     staging = args.output.with_suffix(".json.part")
     staging.write_text(json.dumps(result, separators=(",", ":"), allow_nan=False), encoding="utf-8")
     staging.replace(args.output)

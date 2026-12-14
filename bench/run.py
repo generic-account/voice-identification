@@ -2,6 +2,8 @@
 
 Usage:
   python -m bench.run --reps 4 --budget 200 --workers 5 --out data/bench/pilot.jsonl
+  BENCH_VOICES and BENCH_TASTE_VOICES can point to separate catalogs with identical
+  ordered voice IDs. Use a separate --out for each model/taste catalog combination.
 
 Every strategy meets the same listeners (same taste, same noise settings, same
 random answer stream), so differences come from the strategies, not luck of the draw.
@@ -63,11 +65,20 @@ def shortlist_geometry(pcs):
     return distance, neighbors
 
 
-def setup():
+def load_pools():
     pool = load_pool()
+    taste_path = os.environ.get("BENCH_TASTE_VOICES")
+    taste_pool = load_pool(taste_path) if taste_path else pool
+    if taste_pool.ids != pool.ids:
+        raise ValueError("model and taste pools must have identical ordered voice IDs")
+    return pool, taste_pool
+
+
+def setup(pools=None):
+    pool, taste_pool = load_pools() if pools is None else pools
     kernels = Kernels(pool)
     distance, neighbors = shortlist_geometry(pool.pcs)
-    _state.update(pool=pool, kernels=kernels, distance=distance, neighbors=neighbors,
+    _state.update(pool=pool, taste_pool=taste_pool, kernels=kernels, distance=distance, neighbors=neighbors,
                   spacing=0.4 * kernels.median_distance,
                   raw_kernels=all_input_kernels(pool.pcs, pool.raw, kernels.lengths),
                   wild_raw_kernels=None)
@@ -268,7 +279,7 @@ def session(job):
     n = len(pool.ids)
     seed = listener_seed_sequence(family, snr_index, rep, seed_set)
     listener_seed, answer_seed, held_seed = seed.spawn(3)
-    listener = make_listener(family, SIGNAL_TO_NOISE[snr_index], pool, listener_seed, budget)
+    listener = make_listener(family, SIGNAL_TO_NOISE[snr_index], _state["taste_pool"], listener_seed, budget)
     answers = np.random.default_rng(answer_seed).random(budget)
     held_rng = np.random.default_rng(held_seed)
     first = held_rng.integers(n, size=HELD_OUT_PAIRS)
@@ -383,9 +394,14 @@ def main(argv=None):
     print(f"{len(jobs)} sessions to run, {skipped} already done", flush=True)
     if not jobs:
         return
+    try:
+        pools = load_pools() if os.environ.get("BENCH_TASTE_VOICES") else None
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
     args.out.parent.mkdir(parents=True, exist_ok=True)
     started = time.time()
-    with Workers(min(args.workers, len(jobs)), initializer=setup) as workers, args.out.open("a") as out:
+    with (Workers(min(args.workers, len(jobs)), initializer=setup, initargs=(pools,)) as workers,
+          args.out.open("a") as out):
         for count, rows in enumerate(workers.imap_unordered(session, jobs), start=1):
             for row in rows:
                 if resume_key(row) not in done:

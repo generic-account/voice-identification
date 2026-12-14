@@ -13,12 +13,15 @@ import json
 import math
 from pathlib import Path
 import re
+import sys
 
 import numpy as np
 import pandas as pd
 
-from clac_prepare import read_prompts
-from clac_study_report import fit_projection, prepare, read_recording, read_study, split
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from scripts.clac_study_report import fit_projection, prepare, read_recording, read_study, split
 
 COMPONENTS = 10
 TASKS = ("grandfather", "rainbow")
@@ -99,7 +102,14 @@ def short_name(feature):
     return describe(feature)[0].removesuffix(" (Hz)").removesuffix(" (st)").removesuffix(" (dB)")
 
 
+def pitch_orientation(weights):
+    pitch = [column for column in weights.index if column.startswith("F0semitoneFrom27.5Hz_sma3nz_percentile50")]
+    return -1.0 if pitch and weights[pitch[0]] < 0 else 1.0
+
+
 def main():
+    from scripts.clac_prepare import read_prompts
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", type=Path, default=Path("data/clac-study"))
     parser.add_argument("--paper", type=Path, default=Path("data/clac-paper.pdf"))
@@ -127,8 +137,7 @@ def main():
             # Orient each component so higher values mean higher pitch where it loads on pitch,
             # which keeps the sign stable across refits.
             weights = loadings.loc[pc]
-            pitch = [c for c in weights.index if c.startswith("F0semitoneFrom27.5Hz_sma3nz_percentile50")]
-            sign = -1.0 if pitch and weights[pitch[0]] < 0 else 1.0
+            sign = pitch_orientation(weights)
             top = weights.abs().sort_values(ascending=False).head(5).index
             key = f"{normalize}:{drop}{':resid' if residual else ''}:{pc}"
             columns[key] = scores[pc] * sign

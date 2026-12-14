@@ -11,7 +11,7 @@ import numpy as np
 import soundfile as sf
 
 from scripts.analyze_embeddings import (
-    analyze, canonical_correlations, choose_k, fit_cleaner, identity_scores, probe, r2, split_three,
+    analyze, canonical_correlations, choose_k, fit_cleaner, folds, identity_scores, probe, r2, split_three,
 )
 from scripts.embed_voices import Encoder, embed, window_ranges
 from scripts.prepare_readings import QUALITY_NAMES, prepare
@@ -79,6 +79,16 @@ class ReadingsTest(unittest.TestCase):
 
 
 class EmbeddingAnalysisTest(unittest.TestCase):
+    def test_tuned_probe_shrinks_high_dimensional_noise_to_the_mean(self):
+        rng = np.random.default_rng(42)
+        x = rng.normal(size=(650, 768))
+        y = rng.normal(size=(650, 3))
+        totals = np.zeros((2, y.shape[1]))
+        for test in folds(len(x), 5, seed=71):
+            train = np.setdiff1d(np.arange(len(x)), test)
+            totals += probe(x[train], y[train], x[test], y[test])
+        self.assertTrue(np.all(np.abs(r2(totals)) < .035), r2(totals))
+
     def test_planted_recording_conditions_generalize_and_fall_after_cleaning(self):
         rng = np.random.default_rng(5)
         quality = rng.normal(size=(300, 2))

@@ -1,0 +1,16 @@
+# Stage copies of both catalogs in offline-burst-inputs/ for the burst source snapshot.
+# Remove those copies after submission and keep the catalogs out of git.
+command = '''
+env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
+  BENCH_VOICES=offline-burst-inputs/{model}.json \
+  BENCH_TASTE_VOICES=offline-burst-inputs/{taste}.json \
+  "$BURST_ENV/venv/bin/python" -m bench.run \
+  --config bench/configs/round2-rawmix-lag.json \
+  --strategies mix-bald50-modes50-w40+ep-rawmix-lag18 \
+  --seed-set tune --first-rep 200 --reps 3 --snr 0 2 --budget 200 --workers 1 \
+  --out "$BURST_OUT"/{taste}-{model}.jsonl
+'''
+
+[grid]
+model = ["voices", "voices-clean"]
+taste = ["voices", "voices-clean"]

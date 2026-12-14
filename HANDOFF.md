@@ -45,7 +45,7 @@ her along one or two axes.
   - Clicking a voice plays it and lists its 8 nearest neighbors. "Nearest by" picks the
     distance (`web/neighbors.mjs`): the two visible axes (scaled by spread), all 10 PCs, or all
     components of one speaker embedding (plain Euclidean).
-  - Speaker-embedding axes (ECAPA and WavLM speaker, 20 recording-cleaned standardized PCs each)
+  - Speaker-embedding axes (ECAPA and WavLM speaker, 20 standardized PCs each, recording-cleaned by NAP by default; `--method residual` for the regression residual)
     live in a separate file, `data/explorer/voices-emb.json`, made by
     `scripts/add_embedding_axes.py`. Serve it with `serve_listener.py --explorer
     data/explorer/voices-emb.json` and `build_static.py --explorer data/explorer/voices-emb.json`.

@@ -25,7 +25,8 @@ PASSAGES = ("grandfather", "rainbow")
 METHODS = ("original", "residual", "nap")
 WAVLM_GROUPS = {"early": range(0, 5), "middle": range(5, 9), "late": range(9, 13)}
 COMPONENTS = 20
-RIDGE = .02  # penalty per training row with standardized predictors
+# Stronger penalties come first so an effectively flat validation loss favors shrinkage.
+RIDGE_GRID = np.r_[np.inf, np.logspace(10, -8, 37)]
 
 
 def spread(matrix):
@@ -33,18 +34,39 @@ def spread(matrix):
     return np.where(sd > 1e-12, sd, 1.0)
 
 
-def ridge_predict(x, y, test):
+def ridge_path(x, y, test, penalties):
+    """Predict all requested penalties per target using one spectral decomposition."""
     center, scale = x.mean(axis=0), spread(x)
     fit = (x - center) / scale
     test = (test - center) / scale
     mean = y.mean(axis=0)
     if fit.shape[1] > len(fit):
-        gram = fit @ fit.T
-        gram.flat[::len(gram) + 1] += RIDGE * len(fit)
-        return (test @ fit.T) @ linalg.solve(gram, y - mean, assume_a="pos") + mean
-    gram = fit.T @ fit
-    gram.flat[::len(gram) + 1] += RIDGE * len(fit)
-    return test @ linalg.solve(gram, fit.T @ (y - mean), assume_a="pos") + mean
+        values, vectors = linalg.eigh(fit @ fit.T)
+        keep = values > np.finfo(float).eps * max(fit.shape) * values[-1]
+        vectors = vectors[:, keep]
+        left, right = (test @ fit.T) @ vectors, vectors.T @ (y - mean)
+    else:
+        values, vectors = linalg.eigh(fit.T @ fit)
+        keep = values > np.finfo(float).eps * max(fit.shape) * values[-1]
+        vectors = vectors[:, keep]
+        left, right = test @ vectors, (fit @ vectors).T @ (y - mean)
+    # alpha = normalized penalty times training rows. Infinity gives the training-mean model.
+    coefficients = right[:, None, :] / (values[keep, None, None] + len(fit) * penalties)
+    return (left @ coefficients.reshape(len(right), penalties.shape[0] * y.shape[1])).reshape(
+        len(test), penalties.shape[0], y.shape[1]
+    ) + mean
+
+
+def ridge_predict(x, y, test):
+    if len(x) < 2:
+        return np.broadcast_to(y.mean(axis=0), (len(test), y.shape[1]))
+    losses = np.zeros((len(RIDGE_GRID), y.shape[1]))
+    for valid in folds(len(x), min(3, len(x)), seed=71):
+        train = np.setdiff1d(np.arange(len(x)), valid)
+        error = ridge_path(x[train], y[train], x[valid], RIDGE_GRID[:, None]) - y[valid, None, :]
+        losses += np.sum(error ** 2, axis=0)
+    penalties = RIDGE_GRID[np.argmin(losses, axis=0)]
+    return ridge_path(x, y, test, penalties[None, :])[:, 0, :]
 
 
 def probe(x, y, test_x, test_y):
@@ -270,11 +292,15 @@ def evaluate_group(readings, quality, passage_rows, acoustics, combined, splits,
                     continue
                 center, basis = pca(fit_e)
                 fit_pc, test_pc = (fit_e - center) @ basis, (test_e - center) @ basis
-                q_total += probe(fit_e, fit_q, test_e, test_q)
                 pc_total += probe(fit_q, fit_pc, test_q, test_pc)
                 if scope == "pooled":
-                    result["acoustic_from_embedding"] += probe(fit_e, acoustics[fit], test_e, acoustics[test])
+                    totals = probe(fit_e, np.column_stack([fit_q, acoustics[fit]]),
+                                   test_e, np.column_stack([test_q, acoustics[test]]))
+                    q_total += totals[:, :q.shape[1]]
+                    result["acoustic_from_embedding"] += totals[:, q.shape[1]:]
                     result["embedding_from_acoustic"] += probe(combined[fit], fit_pc, combined[test], test_pc)
+                else:
+                    q_total += probe(fit_e, fit_q, test_e, test_q)
             if len(gallery):
                 passages = [heldout_passage(readings, quality, rows, gallery, cleaner, method, k)[0]
                             for rows in passage_rows]
@@ -342,6 +368,20 @@ def report_group(report, results, names, pc_names, raw_names, k, fold_k, galleri
     table(report, ["Acoustic comparison · held-out R²", *METHODS], zip(labels, *scores, strict=True))
 
 
+def summary_row(name, descriptor_names, results, k, identity, matches):
+    """Each cell lists original, regression residual and NAP, in that order."""
+    def triplet(values):
+        return " / ".join(f"{value:.3f}" if np.isfinite(value) else "—" for value in values)
+
+    leakage = {method: r2(results[method]["leakage"]["pooled"][0]) for method in METHODS}
+    descriptors = ("noise_floor_dbfs", "snr_db", "bandwidth_hz", "log2_original_rate_khz")
+    selected = [triplet(leakage[method][descriptor_names.index(target)] for method in METHODS)
+                if target in descriptor_names else "—" for target in descriptors]
+    return (name, *selected, k, triplet(identity[method][0] for method in METHODS),
+            triplet(match[1] for match in matches), " / ".join(", ".join(match[3].split(", ")[:3])
+                                                              for match in matches))
+
+
 def save_cleaned(path, ids, layers, k, residual, nap):
     path.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(dir=path.parent, suffix=".npz", delete=False) as stream:
@@ -379,8 +419,11 @@ def analyze(embedding_path, quality_path, voices_path, output, report_path, seed
         paired = np.flatnonzero((passage_rows[0] >= 0) & (passage_rows[1] >= 0))
         if not len(paired):
             raise ValueError("identity evaluation needs at least one paired voice")
+        summary = ["# Speaker embeddings · offline analysis", "",
+                   "Cells give original / regression residual / NAP. Leakage is pooled held-out R², "
+                   "identification is held-out cosine rank-1, and NAP rank is the full-data selection."]
+        summary_rows = []
         report = [
-            "# Speaker embeddings · offline analysis", "",
             f"{len(ids)} catalog voices, {len(quality)} readings, {len(paired)} paired voices. "
             f"Readings per passage were {', '.join(f'{task} {np.sum(rows >= 0)}' for task, rows in zip(PASSAGES, passage_rows))}.", "",
             "Source audio is CLAC (Haulcy & Glass, 2021), licensed CC BY-SA 4.0.", "",
@@ -395,8 +438,11 @@ def analyze(embedding_path, quality_path, voices_path, output, report_path, seed
             "for fitting the cleaner and training ridge probes. Both passages of a speaker stay in "
             "the same group. R² sums squared errors and training-mean baseline errors across folds. "
             "Embedding PC targets are fitted inside the probe-training split and ordered by explained "
-            "variance. Ridge uses column-scaled predictors and a penalty of 0.02 per training row. "
-            "NAP rank is tuned by an inner three-way CV on the cleaner-training voices, minimizing "
+            "variance. Three-fold CV within the probe-training voices chooses the ridge penalty "
+            "separately for each target by validation squared error. The grid runs from 10⁻⁸ to "
+            "10¹⁰ per training row in half-decade steps and includes the training-mean model "
+            "(infinite penalty). Predictor scaling is refit in each inner fold. "
+            "NAP rank is tuned by a separate three-way CV on the cleaner-training voices, minimizing "
             "mean positive quality-prediction R² with a 0.005 tolerance for smaller ranks.", "",
             "CCA and neighbour overlap use the full-data representations. Neighbours use Euclidean "
             "distance on standardized embedding PCs and the existing PC coordinates. The combined "
@@ -433,10 +479,13 @@ def analyze(embedding_path, quality_path, voices_path, output, report_path, seed
                                  f"Mean of mean/std-pooled hidden layers {layers[0]}–{layers[-1]}")
             report.extend([f"## {name}", "", f"{layer_description}.", ""])
             report_group(report, results, names, names_pc, pool.raw_names, k, fold_k, galleries, identity, matches)
+            summary_rows.append(summary_row(name, names, results, k, identity, matches))
             print(f"Analyzed {name} ({len(ids)} voices, NAP k={k})", flush=True)
 
+    table(summary, ["Model", "Noise floor", "SNR", "Bandwidth", "Rate", "NAP rank", "ID rank-1",
+                    "kNN-10 overlap with pc10", "Top 3 CCA with pc10"], summary_rows)
     report_path.parent.mkdir(parents=True, exist_ok=True)
-    report_path.write_text("\n".join(report).rstrip() + "\n", encoding="utf-8")
+    report_path.write_text("\n".join(summary + report).rstrip() + "\n", encoding="utf-8")
 
 
 def main():
