@@ -122,3 +122,24 @@ slightly ahead of spacing on average.
 The 6 leaders and BALD are each run with four evidence options: Fisher (the pilot), Hessian, EP,
 and EP with fitted lapse. Random is the reference. EP with fitted lapse costs about 73 s per
 200-comparison session, against about 10 s for Hessian.
+
+### Tuning round 3 result: evidence options (156 listeners)
+Mean composite over the 7 rules:
+
+| Evidence | Composite | Accuracy at 200 | Worst family | Cost per 200-comparison session |
+|---|---|---|---|---|
+| EP, lapse 0.04 | 0.663 | 0.799 | 0.661 | about 23 s |
+| EP, fitted lapse | 0.657 | 0.790 | 0.668 | about 73 s |
+| Hessian | 0.647 | 0.768 | 0.622 | about 10 s |
+| Fisher (pilot) | 0.644 | 0.772 | 0.628 | about 6 s |
+
+EP is best or tied for every rule; averaged over 7 rules, its noise is about ±0.004. Liked areas
+found move little (0.545 against 0.53), and honesty is unchanged. The model choice is EP evidence
+with a fixed lapse. The best combinations are:
+- mv-f0.3-b2 + EP: 0.677
+- mix-bald50-modes50-w40 + EP: 0.676
+- tt-b0.5-e0.15-cov + EP: 0.671
+
+### Tuning round 4 (tune reps 32–33, multi 32–39)
+The top three rules each run on EP with: lapse 0.1, ARD, learn_mix, BMA, PC+raw inputs, and
+additive kernels. This round is queued on Colab.
