@@ -89,6 +89,7 @@ INPUT_KINDS = re.compile(r"^(pc10|raw|pc10\+raw|rawpca[1-9][0-9]*)$")
 SHARE_BOUND = 4.0    # continuous stage: logits within +-4 of the grid optimum
 LENGTH_BOUND = 3.0   # log lengths within +-3 (a factor of 20)
 MIN_LAPSE = np.finfo(float).tiny
+FALLBACK_PENALTY = 1e9   # refit candidates whose observed precision is not PD rank below all others
 
 # Axis labels in voices.json for the LEVEL columns in clac_study_report.py.
 LEVEL_LABELS = frozenset({
@@ -435,8 +436,11 @@ def _evidence_at_mode(Kg, fit, evidence, on_fallback=None, fisher_factor=None):
     return mode_value - np.log(np.diag(L)).sum(), None
 
 
-def laplace(Kg, y, warm=None, lapse=MODEL_LAPSE, *, fast=False, evidence="hessian", on_fallback=None):
-    """Return the fitted mode, Fisher factors for prediction, and selected evidence."""
+def laplace(Kg, y, warm=None, lapse=MODEL_LAPSE, *, fast=False, evidence="fisher", on_fallback=None):
+    """Return the fitted mode, Fisher factors for prediction, and selected evidence.
+
+    The default matches the pilot. Pass evidence="hessian" for the observed curvature.
+    """
     if evidence not in ("hessian", "fisher"):
         raise ValueError(f"unknown evidence {evidence!r}")
     fit = _fit_mode(Kg, y, warm, lapse, fast or evidence == "hessian")
@@ -899,11 +903,13 @@ class Model:
         if refit:
             self.refit(f, s, y)
             return
+        # Only BMA weights read per-update evidence; a single member skips the Hessian.
+        evidence = self.evidence if len(self.members) > 1 else "fisher"
         for member in self.members:
             member.KA = np.column_stack([member.KA, member.K[:, first] - member.K[:, second]])
             member.posterior = Posterior(member.K, member.KA, f, s, y,
                                          warm=member.posterior.a, lapse=member.lapse, fast=True,
-                                         evidence=self.evidence, on_fallback=self._count_evidence_fallback)
+                                         evidence=evidence, on_fallback=self._count_evidence_fallback)
         self._publish()
 
     def _set_members(self, hypers, f, s, y, modes=None, priors=None):
@@ -955,7 +961,12 @@ class Model:
                 start = None if warm is None else warm * (warm_scale / scale) ** 2
                 lapse = hyper["lapse"]
                 fit = _fit_mode(Kg, data.y, start, lapse, fast=True)
-                evidence, _ = _evidence_at_mode(Kg, fit, self.evidence, self._count_evidence_fallback)
+                fell_back = []
+                evidence, _ = _evidence_at_mode(Kg, fit, self.evidence, lambda: fell_back.append(1))
+                if fell_back:
+                    # Fisher evidence is biased toward high lapse and scale; rank it last.
+                    self._count_evidence_fallback()
+                    evidence -= FALLBACK_PENALTY
                 warm = fit[0]
                 evaluated[key] = (evidence, hyper)
                 modes[key] = warm
@@ -985,13 +996,15 @@ class Model:
             for hyper, log_prior in self._continuous_candidates(data, choice, warm_start, lapses, averaging):
                 evaluate(hyper, log_prior)
         else:
-            axes = self._extra_axes()
+            # Lapse varies innermost so each kernel geometry is built once per refit.
+            axes = [axis for axis in self._extra_axes() if "lapse" not in axis[0]]
+            lapses = self.options["lapses"] if self.options["lapse"] == "fit" else (start["lapse"],)
             for *extras, shape in product(*axes, self.kernels.shapes(self.family)):
                 base = dict(start)
                 for extra in extras:
                     base.update(extra)
-                for scale in SCALES:
-                    evaluate({**base, **shape, "scale": scale})
+                for scale, lapse in product(SCALES, lapses):
+                    evaluate({**base, **shape, "scale": scale, "lapse": float(lapse)})
         ranked = sorted(evaluated, key=lambda key: evaluated[key][0] + priors[key], reverse=True)
         if averaging:
             # Prefer distinct kernels among competitive settings. Leave room for
