@@ -1,13 +1,19 @@
 import json
 import os
 import unittest
+from itertools import product
+from unittest.mock import patch
 
 import numpy as np
-from scipy.special import log_ndtr
+from scipy.optimize import brentq
+from scipy.special import log_ndtr, ndtr
 
-from bench.model import LAPSES, Kernels, MixturePosterior, Model, _Data, likelihood_terms
+from bench.model import (
+    LAPSES, MODEL_LAPSE, NUGGETS, SCALES, Kernels, MixturePosterior, Model, _fit_mode,
+    _Data, _ObservedFactor, _evidence_at_mode, laplace, likelihood_terms, matern52,
+)
 from bench.tests import reference_model
-from bench.voices import load_pool
+from bench.voices import Pool, load_pool, standardize
 
 
 def comparisons(pcs, count):
@@ -32,12 +38,17 @@ class PreferenceModelTests(unittest.TestCase):
         pcs = load_pool(path).pcs if path else self.pcs
         pilot = reference_model.Model(reference_model.Kernels(pcs), "gp")
         model = Model(Kernels(pcs), "gp")
+        self.assertEqual(model.evidence, "fisher")
+        self.assertEqual(model.lapse, MODEL_LAPSE)
+        self.assertEqual(Model(Kernels(pcs), "gp", lapse=MODEL_LAPSE).evidence, "hessian")
         for trial, comparison in enumerate(comparisons(pcs, 100), 1):
             with self.subTest(trial=trial):
                 pilot.add(*comparison)
                 model.add(*comparison)
                 np.testing.assert_array_equal(pilot.posterior.mean, model.posterior.mean)
-                self.assertEqual(pilot.hyper, model.hyper)
+                np.testing.assert_array_equal(pilot.posterior.v, model.posterior.v)
+                self.assertEqual(pilot.posterior.evidence, model.posterior.evidence)
+                self.assertEqual({**pilot.hyper, "lapse": MODEL_LAPSE}, model.hyper)
 
     def assert_valid_posterior(self, model):
         p = model.posterior
@@ -86,7 +97,9 @@ class PreferenceModelTests(unittest.TestCase):
                     self.assertLess(sum(shares) + model.hyper.get("additive", 0), 1)
                     self.assertNotEqual(shares[0], 0.2)
                 if setting.get("lapse") == "fit":
-                    self.assertIn(model.hyper["lapse"], LAPSES)
+                    self.assertEqual(model.hyper["lapse"], model.lapse)
+                    if setting.get("average") != "bma":
+                        self.assertIn(model.lapse, LAPSES)
                 elif "lapse" in setting:
                     self.assertEqual(model.posterior.lapse, setting["lapse"])
                 if setting == {"inputs": "pc10+raw"}:
@@ -134,6 +147,149 @@ class PreferenceModelTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             Model(self.kernels, "gp", inputs="rawpca100")
 
+    def test_raw_input_spaces_exclude_exactly_the_pca_level_columns(self):
+        excluded = [
+            "Loudness, mean", "Loudness, 20th percentile", "Loudness, median",
+            "Loudness, 80th percentile", "Loudness, 20–80 range", "Loudness, rising slope",
+            "Loudness, rising slope variation", "Loudness, falling slope",
+            "Loudness, falling slope variation", "Equivalent sound level (dB)",
+        ]
+        kept = ["Pitch, mean (Hz)", "Loudness, variation", "Loudness peaks per second"]
+        names = [*excluded[:5], *kept, *excluded[5:]]
+        raw = self.raw[:, :len(names)].copy()
+        pool = Pool(list(range(len(raw))), self.pcs, raw, names, np.zeros_like(raw))
+        kernels = Kernels(pool)
+        expected = standardize(raw[:, 5:8])
+        np.testing.assert_allclose(kernels.raw, expected, atol=1e-14)
+        np.testing.assert_array_equal(kernels.space("pc10+raw").blocks[1].x,
+                                      kernels.space("raw").blocks[0].x)
+        projected = kernels.space("rawpca3").blocks[0].x
+        np.testing.assert_allclose(projected @ projected.T, expected @ expected.T, atol=1e-13)
+        np.testing.assert_array_equal(pool.raw, self.raw[:, :len(names)])
+        if path := os.environ.get("BENCH_VOICES"):
+            real = load_pool(path)
+            self.assertTrue(set(excluded) <= set(real.raw_names))
+            self.assertEqual(real.raw.shape[1] - Kernels(real).raw.shape[1], len(excluded))
+
+    def test_additive_uses_axis_variance_and_pc_raw_split(self):
+        gp = Model(self.kernels, "gp", additive=True, inputs="pc10+raw", learn_mix=True)
+        pc, raw = gp.space.blocks
+        variances = pc.x.var(axis=0)
+        expected = sum(weight * matern52(np.abs(x[:, None] - x), sd)
+                       for weight, x, sd in zip(variances / variances.sum(), pc.x.T, pc.sd))
+        np.testing.assert_allclose(pc.additive(1.0), expected)
+        for split in (0.2, 0.8):
+            _, parts = gp._unit({**gp.hyper, "split": split}, parts=True)
+            np.testing.assert_allclose(parts["additive"], split * expected + (1 - split) * raw.additive(1.0))
+
+    def test_mixture_exposes_component_and_weighted_lapses(self):
+        model = Model(self.kernels, "gp", average="bma", lapse="fit")
+        hypers = [{**model.members[0].hyper, "lapse": value} for value in (0.0, 0.15)]
+        model._set_members(hypers, *model.arrays())
+        for comparison in comparisons(self.pcs, 4):
+            model.add(*comparison)
+        np.testing.assert_array_equal(model.posterior.component_lapses, [0.0, 0.15])
+        self.assertAlmostEqual(model.lapse, 0.15 * model.posterior.weights[1])
+        self.assertEqual(model.hyper["lapse"], model.posterior.lapse)
+
+    def test_bma_learn_mix_retains_isotropic_length_diversity_and_map_weights(self):
+        model = Model(self.kernels, "gp", average="bma", learn_mix=True, bma_min=0)
+        for comparison in comparisons(self.pcs, 11):
+            model.add(*comparison)
+        self.assertGreater(len({member.hyper["length"] for member in model.members}), 1)
+        self.assertTrue(any(member.log_prior < 0 for member in model.members))
+        score = np.array([member.posterior.evidence + member.log_prior for member in model.members])
+        weights = np.exp(score - score.max())
+        np.testing.assert_allclose(model.posterior.weights, weights / weights.sum())
+
+    def test_bma_discrete_strata_receive_identical_grids(self):
+        model = Model(self.kernels, "gp", average="bma", lapse="fit", lapses=(0.0, 0.15))
+        model._lapse_now = 0.15
+        f, s, choices = map(np.asarray, zip(*comparisons(self.pcs, 10)))
+        y = np.where(choices, 1.0, -1.0)
+        with patch("bench.model._fit_mode", wraps=_fit_mode) as evaluate:
+            model.refit(f, s, y)
+        data = _Data(f, s, y)
+        expected = [scale**2 * data.sandwich(model._unit(
+            {**model.members[0].hyper, "nugget": nugget, "length": length}, data.index))
+            for length, nugget, scale in product(self.kernels.lengths, NUGGETS, SCALES)]
+        grids = {0.0: [], 0.15: []}
+        for call in evaluate.call_args_list[:2 * len(expected)]:
+            Kg, _, _, lapse = call.args[:4]
+            grids[lapse].append(Kg)
+        for actual in grids.values():
+            np.testing.assert_array_equal(actual, expected)
+
+    def test_covariance_cache_refreshes_on_add_and_refit(self):
+        for options in ({}, {"average": "bma"}):
+            with self.subTest(options=options):
+                model = Model(self.kernels, "gp", **options)
+                for comparison in comparisons(self.pcs, 10):
+                    previous = model.posterior.covariance()
+                    self.assertIs(previous, model.posterior.covariance())
+                    model.add(*comparison)
+                    self.assertIsNot(previous, model.posterior.covariance())
+                previous = model.posterior.covariance()
+                model.refit(*model.arrays())
+                self.assertIsNot(previous, model.posterior.covariance())
+                self.assert_valid_posterior(model)
+
+    def test_hessian_and_fisher_evidence_on_one_comparison(self):
+        variance, lapse = 8.0, 0.15
+        y = np.array([1.0])
+
+        def terms(g):
+            p = lapse / 2 + (1 - lapse) * ndtr(g)
+            slope = (1 - lapse) * np.exp(-g**2 / 2) / np.sqrt(2 * np.pi)
+            return p, slope
+
+        g = brentq(lambda x: x / variance - terms(x)[1] / terms(x)[0], 0, variance)
+        p, slope = terms(g)
+        gradient = slope / p
+        mode = np.log(p) - g**2 / (2 * variance)
+        for name, curvature in {"hessian": gradient * (g + gradient),
+                                "fisher": slope**2 / (p * (1 - p))}.items():
+            with self.subTest(evidence=name):
+                a, _, _, _, evidence = laplace(np.array([[variance]]), y, lapse=lapse,
+                                               fast=True, evidence=name)
+                self.assertAlmostEqual(variance * a[0], g, places=7)
+                self.assertAlmostEqual(evidence, mode - 0.5 * np.log1p(variance * curvature), places=8)
+
+    def test_signed_hessian_factor_and_fallback(self):
+        Kg = np.array([[3.0, 1.0], [1.0, 2.0]])
+        curvature = np.array([0.5, -0.15])
+        system = np.eye(2) + curvature[:, None] * Kg
+        factor = _ObservedFactor(Kg, curvature)
+        self.assertAlmostEqual(factor.half_logdet, 0.5 * np.linalg.slogdet(system)[1])
+        np.testing.assert_allclose(factor.precision_update(), np.linalg.solve(system, np.diag(curvature)))
+        # Positive determinant alone cannot detect two negative eigenvalues.
+        g = np.full(2, -3.0)
+        y = np.ones(2)
+        Kg = np.eye(2) * 100
+        log_p, gradient, fisher = likelihood_terms(g, y, 0.15)
+        fit = g / 100, g, log_p, gradient, fisher
+        model = Model(self.kernels, "gp", lapse=0.15)
+        evidence, factor = _evidence_at_mode(Kg, fit, "hessian", model._count_evidence_fallback)
+        self.assertIsNone(factor)
+        self.assertEqual(model.evidence_fallbacks, 1)
+        self.assertEqual(evidence, _evidence_at_mode(Kg, fit, "fisher")[0])
+
+    def test_mode_converges_with_negative_observed_curvature_on_a_lapsed_point(self):
+        Kg = np.full((10, 10), 16.0)
+        y = np.array([1.0] * 9 + [-1.0])
+        a, gradient, *_ = laplace(Kg, y, lapse=0.15, fast=True)
+        g = Kg @ a
+        self.assertLess((gradient * (g + gradient))[-1], 0)
+        np.testing.assert_allclose(g, Kg @ gradient, atol=1e-8, rtol=0)
+
+    def test_invalid_lapse_values_are_rejected(self):
+        for value in (True, False, np.bool_(True), 1e-320, np.nan, np.inf, -0.1, 1.1, None):
+            with self.subTest(lapse=value):
+                with self.assertRaises(ValueError):
+                    Model(self.kernels, "gp", lapse=value)
+                with self.assertRaises(ValueError):
+                    Model(self.kernels, "gp", lapse="fit", lapses=(value,))
+
     def test_zero_lapse_keeps_the_probit_tail(self):
         g = np.array([-30.0, 30.0])
         y = np.array([1.0, -1.0])
@@ -143,19 +299,22 @@ class PreferenceModelTests(unittest.TestCase):
         self.assertTrue((fisher > 0).all())
 
     def test_continuous_evidence_gradient(self):
-        model = Model(self.kernels, "gp", inputs="pc10+raw", ard=True, learn_mix=True, additive=True)
         f, s, choices = map(np.asarray, zip(*comparisons(self.pcs, 16)))
         data = _Data(f, s, np.where(choices, 1.0, -1.0))
         rng = np.random.default_rng(27)
-        for lapse in (0, 0.04, 0.15):
-            with self.subTest(lapse=lapse):
-                base = {**model.hyper, "lapse": lapse}
-                theta = model._to_theta(base)
-                theta += rng.normal(0, 0.1, len(theta))
-                direction = rng.normal(size=len(theta))
-                direction /= np.linalg.norm(direction)
-                _, gradient = model._evidence_gradient(theta, data, base, {})
-                step = 1e-4
-                above = model._evidence_gradient(theta + step * direction, data, base, {})[0]
-                below = model._evidence_gradient(theta - step * direction, data, base, {})[0]
-                self.assertAlmostEqual(gradient @ direction, (above - below) / (2 * step), places=5)
+        for evidence in ("hessian", "fisher"):
+            model = Model(self.kernels, "gp", inputs="pc10+raw", ard=True, learn_mix=True,
+                          additive=True, evidence=evidence)
+            for lapse in (0, 0.04, 0.15):
+                with self.subTest(lapse=lapse, evidence=evidence):
+                    base = {**model.hyper, "lapse": lapse}
+                    theta = model._to_theta(base)
+                    theta += rng.normal(0, 0.1, len(theta))
+                    _, gradient = model._evidence_gradient(theta, data, base, {})
+                    step = 1e-4
+                    finite_difference = [
+                        (model._evidence_gradient(theta + offset, data, base, {})[0]
+                         - model._evidence_gradient(theta - offset, data, base, {})[0]) / (2 * step)
+                        for offset in step * np.eye(len(theta))
+                    ]
+                    np.testing.assert_allclose(gradient, finite_difference, atol=1e-6, rtol=1e-4)

@@ -10,9 +10,8 @@ only in what shapes of taste they can represent:
 
 Likelihood: P(first chosen) = lapse/2 + (1 - lapse) * Phi(f_first - f_second).
 Inference: Laplace approximation in the space of compared differences
-(Rasmussen & Williams, Algorithm 3.1), with Fisher scoring so the curvature
-stays positive under the lapse term. Kernel scale and shape are chosen by the
-Laplace marginal likelihood over a small grid.
+(Rasmussen & Williams, Algorithm 3.1). Optional models use the observed
+curvature for evidence and Fisher information for posterior predictions.
 
 Speed: the grid search works on kernel columns for the compared voices only
 (never full matrices), and the scale is a multiplier on a shared unit-scale
@@ -22,14 +21,15 @@ prior per kernel setting instead of factoring the posterior every trial.
 Options
 -------
 `Model(kernels, family, **options)`. With every option at its default the model is
-the pilot model, bit for bit (that code path is kept verbatim; see
+the pilot model, bit for bit (see
 bench/tests/test_model.py). Each option is independent:
 
 - ard=True        one Matern length per input axis, fitted by evidence (gp only).
 - learn_mix=True  linear, per-voice (nugget) and, if present, additive and PC/raw
                   shares fitted as continuous hyperparameters (gp only).
 - lapse="fit"     lapse chosen from LAPSES by evidence at each refit; or a float.
-- average="bma"   mixture over the best settings by evidence instead of the argmax.
+- evidence=      "hessian" for optional models, "fisher" for the pilot.
+- average="bma"   mixture over the best settings by evidence plus log prior.
 - inputs=         "pc10" (default), "raw", "pc10+raw", "rawpca<k>" (gp only).
                   "pc10+raw" uses equal block weights unless learn_mix is on.
 - additive=True   adds a first-order additive Matern component (gp only).
@@ -40,8 +40,8 @@ scale_prior_sd, fit_iterations, lapses.
 How a refit works when any option is on (`Model._refit_options`):
 
 1. Grid stage: search the pilot grid for discrete models, or profile it one
-   coordinate at a time for continuous models. Then search the enabled discrete
-   extras at the current setting. Each fit uses only compared voices.
+   coordinate at a time for continuous models. Each discrete BMA stratum sees
+   the same pilot grid. Each fit uses only compared voices.
 2. Continuous stage: maximize Laplace evidence plus a weak Gaussian prior in
    log space around the profiled grid setting. ARD frees log lengths and
    learn_mix frees log scale within the pilot scale limits, share logits and
@@ -50,26 +50,29 @@ How a refit works when any option is on (`Model._refit_options`):
 3. Choice: argmax keeps the fitted setting. BMA uses the discrete candidates
    or, after continuous fitting, a small grid around the fit. It keeps up to
    `bma_max` candidates with weight > `bma_min` (at least one) and reweights
-   retained posteriors by exp(evidence) each trial.
+   retained posteriors by exp(evidence + log prior) each trial.
 
-The browser port needs Cholesky, triangular solves, one LU solve per gradient,
-stable normal tails for zero lapse, and projected L-BFGS. The sparse difference
+The browser port needs Cholesky, triangular solves, stable normal tails for
+zero lapse, and projected L-BFGS. The sparse difference
 operator can use two index arrays. Raw PCA preprocessing can stay offline.
-Additive kernels average one dense Matern matrix per axis once per length.
+Additive kernels cache a variance-weighted sum of the axis kernels per length.
 """
 
 import re
+import warnings
 from itertools import product
+from numbers import Real
 
 import numpy as np
 from scipy import sparse
-from scipy.linalg import cho_solve, cholesky, solve_triangular
+from scipy.linalg import LinAlgWarning, cho_solve, cholesky, solve, solve_triangular
 from scipy.linalg.lapack import dpotri
 from scipy.special import log_ndtr, ndtr
 
 from .voices import standardize
 
 MODEL_LAPSE = 0.04
+_DEFAULT_LAPSE = object()
 LINEAR_SHARE = 0.2
 SCALES = [0.5, 1.0, 2.0, 4.0]
 SQRT_2PI = np.sqrt(2 * np.pi)
@@ -81,10 +84,19 @@ LAPSES = (0.0, 0.02, 0.04, 0.08, 0.15)
 NUGGETS = (0.1, 0.35)
 ADDITIVE_SHARES = (0.15, 0.35)
 ADDITIVE_LENGTHS = (0.5, 1.0, 2.0)   # times each axis SD
-SPLITS = (0.25, 0.5, 0.75)           # share of the Matern and linear parts on the PCs
+SPLITS = (0.25, 0.5, 0.75)           # share of the acoustic components on the PCs
 INPUT_KINDS = re.compile(r"^(pc10|raw|pc10\+raw|rawpca[1-9][0-9]*)$")
 SHARE_BOUND = 4.0    # continuous stage: logits within +-4 of the grid optimum
 LENGTH_BOUND = 3.0   # log lengths within +-3 (a factor of 20)
+MIN_LAPSE = np.finfo(float).tiny
+
+# Axis labels in voices.json for the LEVEL columns in clac_study_report.py.
+LEVEL_LABELS = frozenset({
+    "Loudness, mean", "Loudness, 20th percentile", "Loudness, median",
+    "Loudness, 80th percentile", "Loudness, 20–80 range", "Loudness, rising slope",
+    "Loudness, rising slope variation", "Loudness, falling slope",
+    "Loudness, falling slope variation", "Equivalent sound level (dB)",
+})
 
 
 def matern52(distance, length):
@@ -103,6 +115,7 @@ class Block:
     def __init__(self, x, linear=None, distance=None, matern=None):
         self.x = x - x.mean(axis=0)
         self.n, self.d = self.x.shape
+        self._additive = {}
         sd = self.x.std(axis=0)
         sd[sd == 0] = 1
         self.sd = sd
@@ -141,38 +154,45 @@ class Block:
             return k, None, None
         return k, z, (5 / 3) * (1 + r) * e
 
+    def additive(self, multiple):
+        """Variance-weighted sum of 1-D unit Matérns, with lengths in axis SDs."""
+        if multiple not in self._additive:
+            weights = self.x.var(axis=0)
+            weights = weights / weights.sum() if weights.any() else np.full(self.d, 1 / self.d)
+            total = np.zeros((self.n, self.n))
+            for column, sd, weight in zip(self.x.T, self.sd, weights):
+                total += weight * matern52(np.abs(column[:, None] - column), multiple * sd)
+            self._additive[multiple] = total
+        return self._additive[multiple]
+
 
 class InputSpace:
     """The blocks a model reads, plus the additive kernel over all their axes."""
 
     def __init__(self, blocks):
         self.blocks = blocks
-        self.axes = np.column_stack([block.x for block in blocks])
-        self.axis_sd = np.concatenate([block.sd for block in blocks])
-        self.d = self.axes.shape[1]
-        self._additive = {}
-
-    def additive(self, multiple):
-        """Mean over axes of 1-D unit Materns with length multiple x axis SD (cached)."""
-        if multiple not in self._additive:
-            total = np.zeros((len(self.axes), len(self.axes)))
-            for k in range(self.d):
-                column = self.axes[:, k]
-                total += matern52(np.abs(column[:, None] - column[None, :]), multiple * self.axis_sd[k])
-            self._additive[multiple] = total / self.d
-        return self._additive[multiple]
+        self.d = sum(block.d for block in blocks)
 
 
 class Kernels:
     """Unit-scale kernel matrices over the pool, by family and shape.
 
-    `Kernels(pcs)` as before. `Kernels(pool)` or `Kernels(pcs, raw)` also accepts the
-    rank-normalized measurements. Optional input spaces are built on first use.
+    Raw kernels assume rank-normalized measurements. `Kernels(pool)` reads
+    the axis labels from the pool. With an explicit array, use `raw_names`
+    to identify its columns or supply already filtered measurements.
+
+    Raw, PC-plus-raw, and raw PCA exclude loudness mean, 20th percentile,
+    median, 80th percentile, 20–80 range, rising and falling slopes and
+    their variations, and equivalent sound level. These are the ten LEVEL
+    columns used to clean the explorer PCA.
     """
 
-    def __init__(self, pcs, raw=None):
+    def __init__(self, pcs, raw=None, *, raw_names=None):
         if hasattr(pcs, "pcs"):  # a voices.Pool
-            raw = pcs.raw if raw is None else raw
+            if raw is None or raw is pcs.raw:
+                raw = pcs.raw
+                if raw_names is None:
+                    raw_names = pcs.raw_names or None
             pcs = pcs.pcs
         x = pcs - pcs.mean(axis=0)
         self.n = len(x)
@@ -194,6 +214,12 @@ class Kernels:
             raw = np.asarray(raw, dtype=float)
             if raw.ndim != 2 or raw.shape[0] != self.n or raw.shape[1] == 0:
                 raise ValueError("raw must contain one row per voice and at least one measurement")
+            if raw_names is not None:
+                if len(raw_names) != raw.shape[1]:
+                    raise ValueError("raw_names must contain one label per raw measurement")
+                raw = raw[:, [name not in LEVEL_LABELS for name in raw_names]]
+                if raw.shape[1] == 0:
+                    raise ValueError("raw must contain a measurement independent of absolute loudness")
             self.raw = standardize(raw)
         self._distance = distance
         self._blocks, self._spaces = {}, {}
@@ -291,18 +317,16 @@ def _choice_terms(g, lapse):
 
 
 def curvature_terms(g, y, lapse):
-    """Observed curvature -d2 log p / dg2, and d log(Fisher) / dg, for the evidence gradient."""
+    """Observed curvature and its derivative, and the derivative of log Fisher."""
     _, _, slope_over_p, slope_over_q = _choice_terms(g, lapse)
     gradient = np.where(y > 0, slope_over_p, -slope_over_q)
-    return gradient * (g + gradient), -2 * g - slope_over_p + slope_over_q
+    curvature = gradient * (g + gradient)
+    slope = gradient - curvature * (g + 2 * gradient)
+    return curvature, slope, -2 * g - slope_over_p + slope_over_q
 
 
-def laplace(Kg, y, warm=None, lapse=MODEL_LAPSE, *, fast=False):
-    """Fit the mode and compute evidence with Fisher information at that mode.
-
-    Optional models take damped Newton steps with a positive curvature floor.
-    The pilot uses its original Fisher scoring steps.
-    """
+def _fit_mode(Kg, y, warm, lapse, fast):
+    """Maximize the log posterior with a positive curvature floor for optional models."""
     T = len(y)
     a = np.zeros(T)
     if warm is not None:
@@ -317,14 +341,16 @@ def laplace(Kg, y, warm=None, lapse=MODEL_LAPSE, *, fast=False):
             g.fill(0)
             objective = cold
     eye = np.eye(T)
-    for _ in range(40):
+    for _ in range(80 if fast else 40):
         _, gradient, fisher = likelihood_terms(g, y, lapse)
         if fast:
+            if np.max(np.abs(Kg @ gradient - g), initial=0) < 1e-8:
+                break
             fisher = np.maximum(gradient * (g + gradient), 0.05 * fisher)
         root = np.sqrt(fisher)
-        L = cholesky(eye + root[:, None] * Kg * root[None, :], lower=True, check_finite=not fast)
+        L = cholesky(eye + root[:, None] * Kg * root[None, :], lower=True)
         b = fisher * g + gradient
-        a_new = b - root * cho_solve((L, True), root * (Kg @ b), check_finite=not fast)
+        a_new = b - root * cho_solve((L, True), root * (Kg @ b))
         step = 1.0
         while True:  # halve the step until the objective does not fall
             a_try = a + step * (a_new - a)
@@ -337,39 +363,129 @@ def laplace(Kg, y, warm=None, lapse=MODEL_LAPSE, *, fast=False):
             break
         change = np.max(np.abs(g_try - g))
         a, g, objective = a_try, g_try, value
-        if change < 1e-6:
+        if not fast and change < 1e-6:
             break
     log_p, gradient, fisher = likelihood_terms(g, y, lapse)
+    return a, g, log_p, gradient, fisher
+
+
+def _fisher_factor(Kg, fisher):
     root = np.sqrt(fisher)
-    L = cholesky(eye + root[:, None] * Kg * root[None, :], lower=True, check_finite=not fast)
-    evidence = -0.5 * a @ g + log_p - np.log(np.diag(L)).sum()
+    return root, cholesky(np.eye(len(Kg)) + root[:, None] * Kg * root[None, :], lower=True)
+
+
+def _positive_inverse(L):
+    inverse, info = dpotri(L, lower=True)
+    if info != 0 or not np.isfinite(inverse).all():
+        raise np.linalg.LinAlgError("failed to invert the Cholesky factor")
+    return inverse + np.tril(inverse, -1).T
+
+
+class _ObservedFactor:
+    """Factor the signed curvature determinant, allowing a singular Kg.
+
+    With S = sqrt(abs(H)), the symmetric matrix J + S Kg S has sign matrix
+    J = sign(H) (zero counts as positive). Its positive block is PD. The
+    whitened mode precision is PD exactly when the Schur complement of that
+    block is negative definite. Cholesky of the negated Schur complement
+    checks this and gives log det(I + Kg H) from both factors.
+    """
+
+    def __init__(self, Kg, curvature):
+        self.root = np.sqrt(np.abs(curvature))
+        self.negative = np.flatnonzero(curvature < 0)
+        signed = self.root[:, None] * Kg * self.root[None, :]
+        if not len(self.negative):
+            self.L = cholesky(np.eye(len(Kg)) + signed, lower=True)
+            self.half_logdet = np.log(np.diag(self.L)).sum()
+            return
+        neg = self.negative
+        pos = self.positive = np.flatnonzero(curvature >= 0)
+        self.L = cholesky(np.eye(len(pos)) + signed[np.ix_(pos, pos)], lower=True)
+        self.cross = solve_triangular(self.L, signed[np.ix_(pos, neg)], lower=True)
+        schur = np.eye(len(neg)) - signed[np.ix_(neg, neg)] + self.cross.T @ self.cross
+        self.C = cholesky(schur, lower=True)
+        self.half_logdet = np.log(np.diag(self.L)).sum() + np.log(np.diag(self.C)).sum()
+
+    def precision_update(self):
+        """Return (I + H Kg)^-1 H, a symmetric matrix even for signed H."""
+        if not len(self.negative):
+            return self.root[:, None] * _positive_inverse(self.L) * self.root[None, :]
+        pos, neg = self.positive, self.negative
+        forward = np.zeros((len(pos), len(self.root)))
+        forward[:, pos] = solve_triangular(self.L, np.diag(self.root[pos]), lower=True)
+        backward = -self.cross.T @ forward
+        backward[np.arange(len(neg)), neg] = self.root[neg]
+        backward = solve_triangular(self.C, backward, lower=True)
+        return forward.T @ forward - backward.T @ backward
+
+
+def _evidence_at_mode(Kg, fit, evidence, on_fallback=None, fisher_factor=None):
+    a, g, log_p, gradient, fisher = fit
+    mode_value = -0.5 * a @ g + log_p
+    if evidence == "hessian":
+        try:
+            observed = _ObservedFactor(Kg, gradient * (g + gradient))
+        except np.linalg.LinAlgError:
+            if on_fallback is not None:
+                on_fallback()
+        else:
+            return mode_value - observed.half_logdet, observed
+    _, L = _fisher_factor(Kg, fisher) if fisher_factor is None else fisher_factor
+    return mode_value - np.log(np.diag(L)).sum(), None
+
+
+def laplace(Kg, y, warm=None, lapse=MODEL_LAPSE, *, fast=False, evidence="hessian", on_fallback=None):
+    """Return the fitted mode, Fisher factors for prediction, and selected evidence."""
+    if evidence not in ("hessian", "fisher"):
+        raise ValueError(f"unknown evidence {evidence!r}")
+    fit = _fit_mode(Kg, y, warm, lapse, fast or evidence == "hessian")
+    a, _, _, gradient, fisher = fit
+    root, L = _fisher_factor(Kg, fisher)
+    evidence, _ = _evidence_at_mode(Kg, fit, evidence, on_fallback, (root, L))
     return a, gradient, root, L, evidence
 
 
 class Posterior:
     """Laplace posterior over all voices. KA = cov(f, compared differences)."""
 
-    def __init__(self, K, KA, first, second, y, warm=None, lapse=MODEL_LAPSE, *, fast=False):
+    def __init__(self, K, KA, first, second, y, warm=None, lapse=MODEL_LAPSE, *, fast=False,
+                 evidence="fisher", on_fallback=None):
         self.K, self.KA = K, KA
         self.first, self.second = first, second
         self.lapse = lapse
+        self._covariance = None
+        self._reuse_covariance = fast
+        self._v = None
         if len(y) == 0:
             self.mean = np.zeros(len(K))
-            self.v = np.zeros((0, len(K)))
+            self._v = np.zeros((0, len(K)))
             self.a = np.zeros(0)
             self.root = np.zeros(0)
             self.L = np.zeros((0, 0))
             self.evidence = 0.0
             return
         Kg = KA[first] - KA[second]
-        self.a, gradient, self.root, self.L, self.evidence = laplace(Kg, y, warm, lapse, fast=fast)
+        self.a, gradient, self.root, self.L, self.evidence = laplace(
+            Kg, y, warm, lapse, fast=fast, evidence=evidence, on_fallback=on_fallback)
         self.mean = KA @ gradient
-        self.v = solve_triangular(self.L, self.root[:, None] * KA.T, lower=True)  # T x n
+
+    @property
+    def v(self):
+        # Sampling uses L and KA directly, so only covariance queries need v.
+        if self._v is None:
+            self._v = solve_triangular(self.L, self.root[:, None] * self.KA.T, lower=True)
+        return self._v
 
     def covariance(self):
-        return self.K - self.v.T @ self.v
+        if self._covariance is None:
+            self._covariance = self.K - self.v.T @ self.v
+            self._covariance.flags.writeable = False
+        return self._covariance
 
     def pair_variance(self, first, second):
+        if self._reuse_covariance and self._covariance is not None:
+            return _pair_variance(self._covariance, first, second)
         k = self.K[first, first] + self.K[second, second] - 2 * self.K[first, second]
         d = self.v[:, first] - self.v[:, second]
         return np.maximum(k - (d * d).sum(axis=0), 1e-12)
@@ -394,29 +510,42 @@ class Posterior:
         return self.mean + f0 - correction
 
 
+def _pair_variance(covariance, first, second):
+    return np.maximum(covariance[first, first] + covariance[second, second]
+                      - 2 * covariance[first, second], 1e-12)
+
+
 class MixturePosterior:
     """Evidence-weighted mixture of Laplace posteriors (Bayesian model averaging).
 
     Same interface as Posterior. Mean and covariance are moment-matched (within plus
     between components); choice probabilities and draws are exact for the mixture.
-    Cost: every member is updated each trial, so updates cost k times one posterior,
-    and covariance() costs k times as much (k <= bma_max).
+    Each member conditions on the latest comparison. The full covariance
+    is computed on demand once per update.
     """
 
     def __init__(self, parts, weights):
         self.parts = parts
         self.weights = np.asarray(weights, dtype=float)
+        self.component_lapses = np.array([p.lapse for p in parts])
+        self.lapse = float(self.weights @ self.component_lapses)
         self.mean = sum(w * p.mean for w, p in zip(self.weights, parts))
+        self._covariance = None
 
     def covariance(self):
-        out = np.zeros((len(self.mean), len(self.mean)))
-        for w, p in zip(self.weights, self.parts):
-            out += w * p.covariance()
-            shift = p.mean - self.mean
-            out += w * np.outer(shift, shift)
-        return out
+        if self._covariance is None:
+            out = np.zeros((len(self.mean), len(self.mean)))
+            for w, p in zip(self.weights, self.parts):
+                out += w * p.covariance()
+                shift = p.mean - self.mean
+                out += w * np.outer(shift, shift)
+            out.flags.writeable = False
+            self._covariance = out
+        return self._covariance
 
     def pair_variance(self, first, second):
+        if self._covariance is not None:
+            return _pair_variance(self._covariance, first, second)
         m = self.mean[first] - self.mean[second]
         out = 0.0
         for w, p in zip(self.weights, self.parts):
@@ -443,6 +572,7 @@ class _Member:
         self.KA = None
         self.posterior = None
         self._root = None
+        self.log_prior = 0.0
 
     def prior_root(self):
         if self._root is None:
@@ -500,6 +630,11 @@ def _softmax(values):
     return w / w.sum()
 
 
+def _valid_lapse(value):
+    return (isinstance(value, Real) and not isinstance(value, (bool, np.bool_))
+            and (value == 0 or MIN_LAPSE <= value <= 1))
+
+
 def _lbfgs_box(fun, x, lower, upper, iterations, start):
     """Minimize fun(x) -> (value, gradient) within a box, by projected L-BFGS with backtracking.
 
@@ -553,23 +688,32 @@ def _lbfgs_box(fun, x, lower, upper, iterations, start):
 
 
 class Model:
-    """A kernel family plus data; refits hyperparameters by evidence as data grows."""
+    """Refit a kernel family by evidence as comparisons arrive.
+
+    evidence_fallbacks counts evaluations that used Fisher information
+    because the observed mode precision was not positive definite.
+    """
 
     REFIT_AT = {10, 20, 30, 45, 60, 80, 100, 130, 160, 200, 250, 300, 350, 400}
 
-    def __init__(self, kernels, family, *, ard=False, learn_mix=False, lapse=MODEL_LAPSE,
+    def __init__(self, kernels, family, *, ard=False, learn_mix=False, lapse=_DEFAULT_LAPSE,
                  average="argmax", inputs="pc10", additive=False, bma_max=4, bma_min=0.01,
                  ard_prior_sd=1.0, mix_prior_sd=1.0, scale_prior_sd=1.0, fit_iterations=12,
-                 lapses=LAPSES):
+                 lapses=LAPSES, evidence=None):
         self.kernels, self.family = kernels, family
         self.first, self.second, self.y = [], [], []
+        default_lapse = lapse is _DEFAULT_LAPSE
+        if default_lapse:
+            lapse = MODEL_LAPSE
         if average not in ("argmax", "bma"):
             raise ValueError(f"average must be 'argmax' or 'bma', not {average!r}")
         if isinstance(lapse, str):
             if lapse != "fit":
                 raise ValueError(f"lapse must be a number or 'fit', not {lapse!r}")
-        elif not 0 <= lapse <= 1:
-            raise ValueError(f"lapse {lapse} outside [0, 1]")
+        elif not _valid_lapse(lapse):
+            raise ValueError(f"invalid lapse {lapse!r}: expected zero or a normal probability")
+        if evidence not in (None, "hessian", "fisher"):
+            raise ValueError(f"evidence must be 'hessian' or 'fisher', got {evidence!r}")
         if family != "gp" and (ard or learn_mix or additive or inputs != "pc10"):
             raise ValueError("ard, learn_mix, additive and inputs apply to the gp family only")
         self.options = dict(ard=bool(ard), learn_mix=bool(learn_mix), lapse=lapse, average=average,
@@ -581,22 +725,33 @@ class Model:
             raise ValueError("prior standard deviations must be finite and positive")
         if self.options["fit_iterations"] < 1 or self.options["bma_max"] < 1 or not 0 <= bma_min < 1:
             raise ValueError("fit_iterations and bma_max must be positive and bma_min in [0, 1)")
-        if lapse == "fit" and (not self.options["lapses"]
-                               or not all(0 <= value <= 1 for value in self.options["lapses"])):
-            raise ValueError("lapses must supply at least one value in [0, 1]")
+        if not self.options["lapses"] or not all(map(_valid_lapse, self.options["lapses"])):
+            raise ValueError("lapses must supply at least one valid lapse")
+        self.options["lapses"] = tuple(dict.fromkeys(self.options["lapses"]))
         self.legacy = (not ard and not learn_mix and not additive and inputs == "pc10"
-                       and average == "argmax" and not isinstance(lapse, str) and lapse == MODEL_LAPSE)
+                       and average == "argmax" and default_lapse and evidence is None)
+        self.evidence = evidence or ("fisher" if self.legacy else "hessian")
+        self.options["evidence"] = self.evidence
+        self.evidence_fallbacks = 0
         if self.legacy:
             self.set_hyper(kernels.default(family))
             self.posterior = Posterior(self.K, self.KA, *self.arrays())
         else:
             self._init_options()
 
-    # ---- pilot model (verbatim) -------------------------------------------------
+    @property
+    def lapse(self):
+        return self.posterior.lapse
+
+    def _count_evidence_fallback(self):
+        self.evidence_fallbacks += 1
+
+    # ---- pilot model ------------------------------------------------------------
 
     def set_hyper(self, hyper):
-        self.hyper = hyper
-        self.K = self.kernels.full(self.family, **hyper)
+        shape = {name: value for name, value in hyper.items() if name != "lapse"}
+        self.hyper = {**shape, "lapse": MODEL_LAPSE}
+        self.K = self.kernels.full(self.family, **shape)
         first, second, _ = self.arrays()
         self.KA = self.K[:, first] - self.K[:, second]
         self._prior_root = None
@@ -626,11 +781,9 @@ class Model:
             return
         if refit:
             self.refit(f, s, y)
-            warm = None
-        else:
-            self.KA = np.column_stack([self.KA, self.K[:, first] - self.K[:, second]])
-            warm = self.posterior.a
-        self.posterior = Posterior(self.K, self.KA, f, s, y, warm=warm)
+            return
+        self.KA = np.column_stack([self.KA, self.K[:, first] - self.K[:, second]])
+        self.posterior = Posterior(self.K, self.KA, f, s, y, warm=self.posterior.a)
 
     def refit(self, f, s, y):
         if not self.legacy:
@@ -644,13 +797,14 @@ class Model:
             unit_KA = cols[:, position[f]] - cols[:, position[s]]
             unit_Kg = unit_KA[f] - unit_KA[s]
             for scale in SCALES:
-                evidence = laplace(scale ** 2 * unit_Kg, y)[4]
+                evidence = laplace(scale ** 2 * unit_Kg, y, evidence="fisher")[4]
                 if best is None or evidence > best[0]:
                     best = (evidence, dict(scale=scale, **shape))
-        if best[1] != self.hyper:
+        if {**best[1], "lapse": MODEL_LAPSE} != self.hyper:
             self.set_hyper(best[1])
         else:
             self.KA = self.K[:, f] - self.K[:, s]
+        self.posterior = Posterior(self.K, self.KA, f, s, y)
 
     # ---- optional features ------------------------------------------------------
 
@@ -726,16 +880,17 @@ class Model:
         w_additive = hyper.get("additive", 0.0)
         w_matern = 1 - w_nugget - w_linear - w_additive
         unit = w_matern * matern + w_linear * linear
-        additive = None
+        additive, additives = None, []
         if self.options["additive"]:
-            additive = take(self.space.additive(hyper["additive_length"]))
+            additives = [take(block.additive(hyper["additive_length"])) for block in blocks]
+            additive = sum(w * k for w, k in zip(block_weights, additives))
             unit = unit + w_additive * additive
         unit[np.diag_indices(len(unit))] += w_nugget
         if not parts:
             return unit
         return unit, dict(matern=matern, linear=linear, additive=additive, materns=materns,
-                          linears=linears, slopes=slopes, block_weights=block_weights,
-                          w_matern=w_matern, w_linear=w_linear)
+                          linears=linears, additives=additives, slopes=slopes,
+                          block_weights=block_weights, w_matern=w_matern, w_linear=w_linear)
 
     def _full(self, hyper):
         return hyper["scale"] ** 2 * self._unit(hyper)
@@ -747,10 +902,11 @@ class Model:
         for member in self.members:
             member.KA = np.column_stack([member.KA, member.K[:, first] - member.K[:, second]])
             member.posterior = Posterior(member.K, member.KA, f, s, y,
-                                         warm=member.posterior.a, lapse=member.lapse, fast=True)
+                                         warm=member.posterior.a, lapse=member.lapse, fast=True,
+                                         evidence=self.evidence, on_fallback=self._count_evidence_fallback)
         self._publish()
 
-    def _set_members(self, hypers, f, s, y, modes=None):
+    def _set_members(self, hypers, f, s, y, modes=None, priors=None):
         previous = {_key(m.hyper): m for m in self.members}
         members = []
         for hyper in hypers:
@@ -760,7 +916,9 @@ class Model:
             # Start at the mode that scored this setting during the search.
             warm = None if modes is None else modes[key]
             member.posterior = Posterior(member.K, member.KA, f, s, y,
-                                         warm=warm, lapse=member.lapse, fast=True)
+                                         warm=warm, lapse=member.lapse, fast=True,
+                                         evidence=self.evidence, on_fallback=self._count_evidence_fallback)
+            member.log_prior = 0.0 if priors is None else priors[key]
             members.append(member)
         self.members = members
         self._publish()
@@ -771,29 +929,39 @@ class Model:
             self.posterior = self.members[0].posterior
             self.hyper = dict(self.members[0].hyper)
             return
-        weights = _softmax([m.posterior.evidence for m in self.members])
+        weights = _softmax([m.posterior.evidence + m.log_prior for m in self.members])
         self.posterior = MixturePosterior([m.posterior for m in self.members], weights)
         best = int(np.argmax(weights))
         self.hyper = {**self.members[best].hyper,
+                      "lapse": self.posterior.lapse,
                       "bma": [{"weight": float(w), **m.hyper} for w, m in zip(weights, self.members)]}
 
     def _refit_options(self, f, s, y):
         data = _Data(f, s, y)
-        evaluated, modes = {}, {}
+        evaluated, modes, priors = {}, {}, {}
         warm, warm_scale = None, 1.0
+        unit_key, unit_Kg = None, None
 
-        def evaluate(hyper):
-            nonlocal warm, warm_scale
+        def evaluate(hyper, log_prior=0.0):
+            nonlocal warm, warm_scale, unit_key, unit_Kg
             key = _key(hyper)
             if key not in evaluated:
                 scale = hyper["scale"]
-                Kg = scale ** 2 * data.sandwich(self._unit(hyper, data.index))
+                geometry = tuple(item for item in key if item[0] not in ("scale", "lapse"))
+                if geometry != unit_key:
+                    unit_key = geometry
+                    unit_Kg = data.sandwich(self._unit(hyper, data.index))
+                Kg = scale ** 2 * unit_Kg
                 start = None if warm is None else warm * (warm_scale / scale) ** 2
-                warm, *_, evidence = laplace(Kg, data.y, start, hyper["lapse"], fast=True)
+                lapse = hyper["lapse"]
+                fit = _fit_mode(Kg, data.y, start, lapse, fast=True)
+                evidence, _ = _evidence_at_mode(Kg, fit, self.evidence, self._count_evidence_fallback)
+                warm = fit[0]
                 evaluated[key] = (evidence, hyper)
                 modes[key] = warm
                 warm_scale = scale
-            return evaluated[key]
+            priors[key] = log_prior
+            return evaluated[key][0] + log_prior, hyper
 
         def best_on_axis(base, changes):
             return max((evaluate({**base, **change}) for change in changes),
@@ -804,45 +972,87 @@ class Model:
         if self.continuous:
             # Warm-start the isotropic profile from the last refit and vary one axis at a time.
             choice = {**self._isotropic, **start}
-            choice = best_on_axis(choice, [{"scale": s} for s in SCALES])
             choice = best_on_axis(choice, [{"length": length} for length in self.kernels.lengths])
             choice = best_on_axis(choice, [{"nugget": nugget} for nugget in NUGGETS])
+            for changes in self._extra_axes():
+                choice = best_on_axis(choice, changes)
+            lapses = self.options["lapses"] if self.options["lapse"] == "fit" else (choice["lapse"],)
+            choice = best_on_axis(choice, [dict(scale=s, lapse=float(lapse))
+                                          for s, lapse in product(SCALES, lapses)])
             self._isotropic = {name: choice[name] for name in ("scale", "length", "nugget")}
-        else:
-            grid = [dict(shape, scale=scale) for shape in self.kernels.shapes(self.family)
-                    for scale in SCALES]
-            choice = best_on_axis(start, grid)
-        for changes in self._extra_axes():
-            choice = best_on_axis(choice, changes)
-
-        if self.continuous:
-            choice = self._fit_continuous(data, choice, modes[_key(choice)])
-            # Preserve fitted ARD lengths and shares in every mixture component.
+            warm_start = modes[_key(choice)]
             evaluated.clear()
-            evaluate(choice)
-            if self.options["lapse"] == "fit":
-                choice = best_on_axis(choice, [{"lapse": float(v)} for v in self.options["lapses"]])
-            if averaging:
-                for ratio in (0.7, 1.4):
-                    scale = float(np.clip(choice["scale"] * ratio, SCALES[0], SCALES[-1]))
-                    evaluate({**choice, "scale": scale})
-                    if "lengths" in choice:
-                        evaluate({**choice, "lengths": tuple(length * ratio for length in choice["lengths"])})
-        elif any(choice[name] != value for name, value in start.items()):
-            # Once an extra changes, check the pilot grid at that setting too.
-            choice = best_on_axis(choice, grid)
-        if averaging:
-            candidates = list(evaluated.values())
-            weights = _softmax([evidence for evidence, _ in candidates])
-            order = np.argsort(-weights, kind="stable")
-            keep = [i for i in order[:self.options["bma_max"]] if weights[i] > self.options["bma_min"]]
-            chosen = [candidates[i][1] for i in (keep or order[:1])]
+            for hyper, log_prior in self._continuous_candidates(data, choice, warm_start, lapses, averaging):
+                evaluate(hyper, log_prior)
         else:
-            chosen = [choice]
+            axes = self._extra_axes()
+            for *extras, shape in product(*axes, self.kernels.shapes(self.family)):
+                base = dict(start)
+                for extra in extras:
+                    base.update(extra)
+                for scale in SCALES:
+                    evaluate({**base, **shape, "scale": scale})
+        ranked = sorted(evaluated, key=lambda key: evaluated[key][0] + priors[key], reverse=True)
+        if averaging:
+            # Prefer distinct kernels among competitive settings. Leave room for
+            # multiple lapses on one kernel if too few distinct kernels qualify.
+            unique, repeats = [], []
+            seen = set()
+            best_score = evaluated[ranked[0]][0] + priors[ranked[0]]
+            for key in ranked:
+                relative_weight = np.exp(evaluated[key][0] + priors[key] - best_score)
+                if relative_weight <= self.options["bma_min"]:
+                    break
+                geometry = tuple(setting for setting in key if setting[0] != "lapse")
+                (repeats if geometry in seen else unique).append(key)
+                seen.add(geometry)
+            selected = (unique + repeats)[:self.options["bma_max"]]
+            weights = _softmax([evaluated[key][0] + priors[key] for key in selected])
+            selected = [key for key, weight in zip(selected, weights) if weight > self.options["bma_min"]]
+        else:
+            selected = ranked[:1]
+        chosen = [evaluated[key][1] for key in (selected or ranked[:1])]
         self._lapse_now = chosen[0]["lapse"]
-        self._set_members(chosen, f, s, y, modes)
+        self._set_members(chosen, f, s, y, modes, priors)
 
     # ---- continuous stage --------------------------------------------------------
+
+    def _continuous_candidates(self, data, base, warm, lapses, averaging):
+        theta, center, sd, lower, upper = self._fit_continuous(data, base, warm)
+        optimum = self._from_theta(theta, base)
+        candidates = [(optimum, theta)]
+        extras = [{}]
+        if averaging:
+            learn_mix = self.options["learn_mix"]
+            for ratio in (0.7, 1.4):
+                if learn_mix:
+                    scale = theta.copy()
+                    scale[0] += np.log(ratio)
+                    scale = np.clip(scale, lower, upper)
+                    candidates.append((self._from_theta(scale, base), scale))
+                if self.options["ard"]:
+                    length = theta.copy()
+                    at = int(learn_mix)
+                    length[at:at + self.space.d] += np.log(ratio)
+                    length = np.clip(length, lower, upper)
+                    candidates.append((self._from_theta(length, base), length))
+                else:
+                    length = float(np.clip(base["length"] * ratio,
+                                           self.kernels.lengths[0], self.kernels.lengths[-1]))
+                    candidates.append(({**optimum, "length": length}, theta))
+            if not learn_mix:
+                at = SCALES.index(base["scale"])
+                candidates.extend(({**optimum, "scale": scale}, theta)
+                                  for scale in SCALES[max(0, at - 1):at + 2] if scale != base["scale"])
+            if self.options["additive"]:
+                shares = (optimum["additive"],) if learn_mix else ADDITIVE_SHARES
+                extras = [dict(additive=share, additive_length=length)
+                          for share, length in product(shares, ADDITIVE_LENGTHS)]
+        for hyper, point in candidates:
+            z = (point - center) / sd
+            log_prior = -0.5 * (z @ z)
+            for extra, lapse in product(extras, lapses):
+                yield {**hyper, **extra, "lapse": float(lapse)}, log_prior
 
     def _share_names(self):
         names = ["matern", "linear", "nugget"]
@@ -903,32 +1113,44 @@ class Model:
         return sd, lower, upper
 
     def _evidence_gradient(self, theta, data, base, state):
-        """Laplace evidence and its exact gradient in theta (R&W Algorithm 5.1, Fisher variant).
+        """Differentiate the evidence at a stationary mode in compared-voice space.
 
-        E = -a'g/2 + log p(y|g) - log|B|/2 with B = I + W^1/2 Kg W^1/2 and W the Fisher
-        information at the mode. dE = explicit + implicit, where the implicit term goes
-        through the mode g(theta): it needs the observed curvature H (not W) because g is
-        the true mode of log p(y|g) - g'Kg^-1 g/2. Everything is mapped back to the
-        compared voices (m x m) with the difference operator P, so each kernel
-        derivative is an m x m matrix and ARD gradients cost O(m^2 d).
+        For the selected curvature C, the explicit determinant gradient uses
+        R = (I + C Kg)^-1 C. The implicit gradient uses the derivative of C
+        and V = Kg - Kg R Kg. The mode responds according to its observed
+        Hessian regardless of which curvature scored the determinant.
         """
         hyper = self._from_theta(theta, base)
         unit, parts = self._unit(hyper, data.index, parts=True)
         scale2 = hyper["scale"] ** 2
         Kg = scale2 * data.sandwich(unit)
         lapse = hyper["lapse"]
-        a, _, root, L, evidence = laplace(Kg, data.y, state.get("a"), lapse, fast=True)
+        fit = _fit_mode(Kg, data.y, state.get("a"), lapse, fast=True)
+        a, g, _, _, fisher = fit
         state["a"] = a
-        T = len(data.y)
-        B_inverse, info = dpotri(L, lower=True)
-        if info != 0:
-            raise np.linalg.LinAlgError("failed to invert the Fisher factor")
-        B_inverse += np.tril(B_inverse, -1).T
-        R = root[:, None] * B_inverse * root[None, :]
-        curvature, log_fisher_slope = curvature_terms(Kg @ a, data.y, lapse)
-        # d evidence / d g at the mode: only the log-determinant term depends on g there.
-        s2 = -0.5 * (1 - np.diag(B_inverse)) * log_fisher_slope
-        u = np.linalg.solve(np.eye(T) + curvature[:, None] * Kg, s2)
+        fisher_factor = _fisher_factor(Kg, fisher) if self.evidence == "fisher" else None
+        evidence, observed = _evidence_at_mode(Kg, fit, self.evidence,
+                                               self._count_evidence_fallback, fisher_factor)
+        curvature, slope, log_fisher_slope = curvature_terms(g, data.y, lapse)
+        if observed is not None:
+            R = observed.precision_update()
+            variance = np.diag(Kg) - np.einsum("ij,ji->i", Kg @ R, Kg)
+            s2 = -0.5 * variance * slope
+            u = s2 - R @ (Kg @ s2)
+        else:
+            root, L = _fisher_factor(Kg, fisher) if fisher_factor is None else fisher_factor
+            inverse = _positive_inverse(L)
+            R = root[:, None] * inverse * root[None, :]
+            s2 = -0.5 * (1 - np.diag(inverse)) * log_fisher_slope
+            # Near a singular observed precision the mode response may be
+            # undefined. Use its least-squares response if the solve fails.
+            system = np.eye(len(Kg)) + curvature[:, None] * Kg
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", LinAlgWarning)
+                try:
+                    u = solve(system, s2)
+                except (np.linalg.LinAlgError, LinAlgWarning):
+                    u = np.linalg.lstsq(system, s2, rcond=np.sqrt(np.finfo(float).eps))[0]
         alpha, beta = data.back(a), data.back(u)
         G = 0.5 * (np.outer(alpha, alpha) - data.back_matrix(R))
         G += 0.5 * (np.outer(alpha, beta) + np.outer(beta, alpha))
@@ -951,6 +1173,8 @@ class Model:
                 rho = hyper["split"]
                 diff = (parts["w_matern"] * (parts["materns"][0] - parts["materns"][1])
                         + parts["w_linear"] * (parts["linears"][0] - parts["linears"][1]))
+                if self.options["additive"]:
+                    diff += hyper["additive"] * (parts["additives"][0] - parts["additives"][1])
                 gradient.append(scale2 * rho * (1 - rho) * np.vdot(G, diff))
         return evidence, np.array(gradient)
 
@@ -976,4 +1200,4 @@ class Model:
         hyper = self._from_theta(x, base)
         self._previous = {k: hyper[k] for k in ("scale", "lengths", "linear", "nugget", "additive", "split")
                           if k in hyper}
-        return hyper
+        return x, center, sd, lower, upper
