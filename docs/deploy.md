@@ -68,3 +68,8 @@ GitHub Actions; the `github-pages` environment deploys from `main` only). The `s
 holds the full build: 7,688 clips, 857 voices, a 333 MB bundle, 342 MB unpacked. The owner's
 earlier localhost votes were not migrated (owner's decision); on Pages, votes live only in
 browser storage, which the owner accepted.
+
+Since 2026-12-14 the live explorer data comes from `data/explorer/voices-emb.json` (the PCA and
+measurements plus 20 ECAPA and 20 WavLM speaker-embedding axes; see
+`scripts/add_embedding_axes.py`). Rebuild with
+`python scripts/build_static.py --explorer data/explorer/voices-emb.json` to keep them.
