@@ -1,108 +1,724 @@
 [
-  {"name": "random", "model": "gp", "rule": "random", "epsilon": 0},
-
-  {"name": "bald-e0", "model": "gp", "rule": "bald", "epsilon": 0},
-  {"name": "bald-e0.15", "model": "gp", "rule": "bald", "epsilon": 0.15},
-  {"name": "bald-e0.15-cov", "model": "gp", "rule": "bald", "epsilon": 0.15,
-   "rule_options": {"explore": "coverage"}},
-  {"name": "bald-e0.3-d0.99", "model": "gp", "rule": "bald", "epsilon": 0.3,
-   "rule_options": {"epsilon_decay": 0.99}},
-
-  {"name": "ts-t1", "model": "gp", "rule": "thompson", "epsilon": 0.15},
-  {"name": "ts-t0.7", "model": "gp", "rule": "thompson", "epsilon": 0.15,
-   "rule_options": {"thompson": {"temperature": 0.7}}},
-  {"name": "ts-t1.5", "model": "gp", "rule": "thompson", "epsilon": 0.15,
-   "rule_options": {"thompson": {"temperature": 1.5}}},
-  {"name": "ts-t1-d4", "model": "gp", "rule": "thompson", "epsilon": 0.15,
-   "rule_options": {"thompson": {"draws": 4}}},
-  {"name": "ts-t1-e0", "model": "gp", "rule": "thompson", "epsilon": 0},
-  {"name": "ts-t1-e0.3-d0.99-cov", "model": "gp", "rule": "thompson", "epsilon": 0.3,
-   "rule_options": {"explore": "coverage", "epsilon_decay": 0.99}},
-
-  {"name": "tt-b0.25", "model": "gp", "rule": "top-two-thompson", "epsilon": 0.15,
-   "rule_options": {"top-two-thompson": {"beta": 0.25}}},
-  {"name": "tt-b0.5", "model": "gp", "rule": "top-two-thompson", "epsilon": 0.15,
-   "rule_options": {"top-two-thompson": {"beta": 0.5}}},
-  {"name": "tt-b0.75", "model": "gp", "rule": "top-two-thompson", "epsilon": 0.15,
-   "rule_options": {"top-two-thompson": {"beta": 0.75}}},
-  {"name": "tt-b0.5-t1.5", "model": "gp", "rule": "top-two-thompson", "epsilon": 0.15,
-   "rule_options": {"top-two-thompson": {"beta": 0.5, "temperature": 1.5}}},
-
-  {"name": "tvb-k1", "model": "gp", "rule": "thompson-vs-best", "epsilon": 0.15,
-   "rule_options": {"thompson-vs-best": {"k": 1}}},
-  {"name": "tvb-k5", "model": "gp", "rule": "thompson-vs-best", "epsilon": 0.15,
-   "rule_options": {"thompson-vs-best": {"k": 5}}},
-  {"name": "tvb-k20", "model": "gp", "rule": "thompson-vs-best", "epsilon": 0.15,
-   "rule_options": {"thompson-vs-best": {"k": 20}}},
-  {"name": "tvb-k5-t1.5", "model": "gp", "rule": "thompson-vs-best", "epsilon": 0.15,
-   "rule_options": {"thompson-vs-best": {"k": 5, "temperature": 1.5}}},
-
-  {"name": "mi-area-r1-s64-c32", "model": "gp", "rule": "maxinfo", "epsilon": 0.15,
-   "rule_options": {"maxinfo": {"condition": "cluster", "radius": 1.0, "draws": 64, "candidates": 32}}},
-  {"name": "mi-area-r0.8-s64-c32", "model": "gp", "rule": "maxinfo", "epsilon": 0.15,
-   "rule_options": {"maxinfo": {"condition": "cluster", "radius": 0.8, "draws": 64, "candidates": 32}}},
-  {"name": "mi-area-r1.2-s64-c32", "model": "gp", "rule": "maxinfo", "epsilon": 0.15,
-   "rule_options": {"maxinfo": {"condition": "cluster", "radius": 1.2, "draws": 64, "candidates": 32}}},
-  {"name": "mi-area-r1-s72-c32", "model": "gp", "rule": "maxinfo", "epsilon": 0.15,
-   "rule_options": {"maxinfo": {"condition": "cluster", "radius": 1.0, "draws": 72, "candidates": 32}}},
-  {"name": "mi-area-r1-s64-c48", "model": "gp", "rule": "maxinfo", "epsilon": 0.15,
-   "rule_options": {"maxinfo": {"condition": "cluster", "radius": 1.0, "draws": 64, "candidates": 48}}},
-  {"name": "mi-value-s64-c32", "model": "gp", "rule": "maxinfo", "epsilon": 0.15,
-   "rule_options": {"maxinfo": {"condition": "value", "draws": 64, "candidates": 32}}},
-
-  {"name": "ucb-b0.5", "model": "gp", "rule": "ucb", "epsilon": 0.15,
-   "rule_options": {"ucb": {"beta": 0.5}}},
-  {"name": "ucb-b1", "model": "gp", "rule": "ucb", "epsilon": 0.15,
-   "rule_options": {"ucb": {"beta": 1.0}}},
-  {"name": "ucb-b2", "model": "gp", "rule": "ucb", "epsilon": 0.15,
-   "rule_options": {"ucb": {"beta": 2.0}}},
-  {"name": "ucb-b3", "model": "gp", "rule": "ucb", "epsilon": 0.15,
-   "rule_options": {"ucb": {"beta": 3.0}}},
-
-  {"name": "mv-f1", "model": "gp", "rule": "maxvar", "epsilon": 0.15,
-   "rule_options": {"maxvar": {"top_fraction": 1.0}}},
-  {"name": "mv-f0.3-b2", "model": "gp", "rule": "maxvar", "epsilon": 0.15,
-   "rule_options": {"maxvar": {"top_fraction": 0.3, "beta": 2.0}}},
-  {"name": "mv-f0.1-b2", "model": "gp", "rule": "maxvar", "epsilon": 0.15,
-   "rule_options": {"maxvar": {"top_fraction": 0.1, "beta": 2.0}}},
-  {"name": "mv-f0.04-b2", "model": "gp", "rule": "maxvar", "epsilon": 0.15,
-   "rule_options": {"maxvar": {"top_fraction": 0.04, "beta": 2.0}}},
-  {"name": "mv-f0.04-b1", "model": "gp", "rule": "maxvar", "epsilon": 0.15,
-   "rule_options": {"maxvar": {"top_fraction": 0.04, "beta": 1.0}}},
-
-  {"name": "modes-r0.8-n10", "model": "gp", "rule": "modes", "epsilon": 0.15,
-   "rule_options": {"modes": {"radius": 0.8, "recent": 10}}},
-  {"name": "modes-r1-n10", "model": "gp", "rule": "modes", "epsilon": 0.15,
-   "rule_options": {"modes": {"radius": 1.0, "recent": 10}}},
-  {"name": "modes-r1.2-n10", "model": "gp", "rule": "modes", "epsilon": 0.15,
-   "rule_options": {"modes": {"radius": 1.2, "recent": 10}}},
-  {"name": "modes-r1-n30", "model": "gp", "rule": "modes", "epsilon": 0.15,
-   "rule_options": {"modes": {"radius": 1.0, "recent": 30}}},
-  {"name": "modes-r1.2-n30-b1", "model": "gp", "rule": "modes", "epsilon": 0.15,
-   "rule_options": {"modes": {"radius": 1.2, "recent": 30, "beta": 1.0}}},
-
-  {"name": "eubo-kall", "model": "gp", "rule": "eubo", "epsilon": 0.15},
-  {"name": "eubo-k3", "model": "gp", "rule": "eubo", "epsilon": 0.15,
-   "rule_options": {"eubo": {"k": 3}}},
-  {"name": "eubo-k10", "model": "gp", "rule": "eubo", "epsilon": 0.15,
-   "rule_options": {"eubo": {"k": 10}}},
-  {"name": "eubo-k30", "model": "gp", "rule": "eubo", "epsilon": 0.15,
-   "rule_options": {"eubo": {"k": 30}}},
-  {"name": "eubo-k10-e0", "model": "gp", "rule": "eubo", "epsilon": 0,
-   "rule_options": {"eubo": {"k": 10}}},
-  {"name": "eubo-k10-e0.3-d0.99-cov", "model": "gp", "rule": "eubo", "epsilon": 0.3,
-   "rule_options": {"eubo": {"k": 10}, "explore": "coverage", "epsilon_decay": 0.99}},
-
-  {"name": "mix-bald50-ts50-w40", "model": "gp", "rule": "mix", "epsilon": 0.15,
-   "rule_options": {"warmup": 40, "mix": {"bald": 0.5, "thompson": 0.5}}},
-  {"name": "mix-bald50-ts50-w20", "model": "gp", "rule": "mix", "epsilon": 0.15,
-   "rule_options": {"warmup": 20, "mix": {"bald": 0.5, "thompson": 0.5}}},
-  {"name": "mix-bald75-ts25-w40", "model": "gp", "rule": "mix", "epsilon": 0.15,
-   "rule_options": {"warmup": 40, "mix": {"bald": 0.75, "thompson": 0.25}}},
-  {"name": "mix-bald50-eubo50-w40", "model": "gp", "rule": "mix", "epsilon": 0.15,
-   "rule_options": {"warmup": 40, "mix": {"bald": 0.5, "eubo": 0.5}}},
-  {"name": "mix-bald50-ucb50-w20", "model": "gp", "rule": "mix", "epsilon": 0.15,
-   "rule_options": {"warmup": 20, "mix": {"bald": 0.5, "ucb": 0.5}}},
-  {"name": "mix-bald50-modes50-w40", "model": "gp", "rule": "mix", "epsilon": 0.15,
-   "rule_options": {"warmup": 40, "mix": {"bald": 0.5, "modes": 0.5}}}
+ {
+  "name": "random",
+  "model": "gp",
+  "rule": "random",
+  "epsilon": 0,
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "bald-e0",
+  "model": "gp",
+  "rule": "bald",
+  "epsilon": 0,
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "bald-e0.15",
+  "model": "gp",
+  "rule": "bald",
+  "epsilon": 0.15,
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "bald-e0.15-cov",
+  "model": "gp",
+  "rule": "bald",
+  "epsilon": 0.15,
+  "rule_options": {
+   "explore": "coverage"
+  },
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "bald-e0.3-d0.99",
+  "model": "gp",
+  "rule": "bald",
+  "epsilon": 0.3,
+  "rule_options": {
+   "epsilon_decay": 0.99
+  },
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "ts-t1",
+  "model": "gp",
+  "rule": "thompson",
+  "epsilon": 0.15,
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "ts-t0.7",
+  "model": "gp",
+  "rule": "thompson",
+  "epsilon": 0.15,
+  "rule_options": {
+   "thompson": {
+    "temperature": 0.7
+   }
+  },
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "ts-t1.5",
+  "model": "gp",
+  "rule": "thompson",
+  "epsilon": 0.15,
+  "rule_options": {
+   "thompson": {
+    "temperature": 1.5
+   }
+  },
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "ts-t1-d4",
+  "model": "gp",
+  "rule": "thompson",
+  "epsilon": 0.15,
+  "rule_options": {
+   "thompson": {
+    "draws": 4
+   }
+  },
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "ts-t1-e0",
+  "model": "gp",
+  "rule": "thompson",
+  "epsilon": 0,
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "ts-t1-e0.3-d0.99-cov",
+  "model": "gp",
+  "rule": "thompson",
+  "epsilon": 0.3,
+  "rule_options": {
+   "explore": "coverage",
+   "epsilon_decay": 0.99
+  },
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "tt-b0.25",
+  "model": "gp",
+  "rule": "top-two-thompson",
+  "epsilon": 0.15,
+  "rule_options": {
+   "top-two-thompson": {
+    "beta": 0.25
+   }
+  },
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "tt-b0.5",
+  "model": "gp",
+  "rule": "top-two-thompson",
+  "epsilon": 0.15,
+  "rule_options": {
+   "top-two-thompson": {
+    "beta": 0.5
+   }
+  },
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "tt-b0.75",
+  "model": "gp",
+  "rule": "top-two-thompson",
+  "epsilon": 0.15,
+  "rule_options": {
+   "top-two-thompson": {
+    "beta": 0.75
+   }
+  },
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "tt-b0.5-t1.5",
+  "model": "gp",
+  "rule": "top-two-thompson",
+  "epsilon": 0.15,
+  "rule_options": {
+   "top-two-thompson": {
+    "beta": 0.5,
+    "temperature": 1.5
+   }
+  },
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "tvb-k1",
+  "model": "gp",
+  "rule": "thompson-vs-best",
+  "epsilon": 0.15,
+  "rule_options": {
+   "thompson-vs-best": {
+    "k": 1
+   }
+  },
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "tvb-k5",
+  "model": "gp",
+  "rule": "thompson-vs-best",
+  "epsilon": 0.15,
+  "rule_options": {
+   "thompson-vs-best": {
+    "k": 5
+   }
+  },
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "tvb-k20",
+  "model": "gp",
+  "rule": "thompson-vs-best",
+  "epsilon": 0.15,
+  "rule_options": {
+   "thompson-vs-best": {
+    "k": 20
+   }
+  },
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "tvb-k5-t1.5",
+  "model": "gp",
+  "rule": "thompson-vs-best",
+  "epsilon": 0.15,
+  "rule_options": {
+   "thompson-vs-best": {
+    "k": 5,
+    "temperature": 1.5
+   }
+  },
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "mi-area-r1-s64-c32",
+  "model": "gp",
+  "rule": "maxinfo",
+  "epsilon": 0.15,
+  "rule_options": {
+   "maxinfo": {
+    "condition": "cluster",
+    "radius": 1.0,
+    "draws": 64,
+    "candidates": 32
+   }
+  },
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "mi-area-r0.8-s64-c32",
+  "model": "gp",
+  "rule": "maxinfo",
+  "epsilon": 0.15,
+  "rule_options": {
+   "maxinfo": {
+    "condition": "cluster",
+    "radius": 0.8,
+    "draws": 64,
+    "candidates": 32
+   }
+  },
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "mi-area-r1.2-s64-c32",
+  "model": "gp",
+  "rule": "maxinfo",
+  "epsilon": 0.15,
+  "rule_options": {
+   "maxinfo": {
+    "condition": "cluster",
+    "radius": 1.2,
+    "draws": 64,
+    "candidates": 32
+   }
+  },
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "mi-area-r1-s72-c32",
+  "model": "gp",
+  "rule": "maxinfo",
+  "epsilon": 0.15,
+  "rule_options": {
+   "maxinfo": {
+    "condition": "cluster",
+    "radius": 1.0,
+    "draws": 72,
+    "candidates": 32
+   }
+  },
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "mi-area-r1-s64-c48",
+  "model": "gp",
+  "rule": "maxinfo",
+  "epsilon": 0.15,
+  "rule_options": {
+   "maxinfo": {
+    "condition": "cluster",
+    "radius": 1.0,
+    "draws": 64,
+    "candidates": 48
+   }
+  },
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "mi-value-s64-c32",
+  "model": "gp",
+  "rule": "maxinfo",
+  "epsilon": 0.15,
+  "rule_options": {
+   "maxinfo": {
+    "condition": "value",
+    "draws": 64,
+    "candidates": 32
+   }
+  },
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "ucb-b0.5",
+  "model": "gp",
+  "rule": "ucb",
+  "epsilon": 0.15,
+  "rule_options": {
+   "ucb": {
+    "beta": 0.5
+   }
+  },
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "ucb-b1",
+  "model": "gp",
+  "rule": "ucb",
+  "epsilon": 0.15,
+  "rule_options": {
+   "ucb": {
+    "beta": 1.0
+   }
+  },
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "ucb-b2",
+  "model": "gp",
+  "rule": "ucb",
+  "epsilon": 0.15,
+  "rule_options": {
+   "ucb": {
+    "beta": 2.0
+   }
+  },
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "ucb-b3",
+  "model": "gp",
+  "rule": "ucb",
+  "epsilon": 0.15,
+  "rule_options": {
+   "ucb": {
+    "beta": 3.0
+   }
+  },
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "mv-f1",
+  "model": "gp",
+  "rule": "maxvar",
+  "epsilon": 0.15,
+  "rule_options": {
+   "maxvar": {
+    "top_fraction": 1.0
+   }
+  },
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "mv-f0.3-b2",
+  "model": "gp",
+  "rule": "maxvar",
+  "epsilon": 0.15,
+  "rule_options": {
+   "maxvar": {
+    "top_fraction": 0.3,
+    "beta": 2.0
+   }
+  },
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "mv-f0.1-b2",
+  "model": "gp",
+  "rule": "maxvar",
+  "epsilon": 0.15,
+  "rule_options": {
+   "maxvar": {
+    "top_fraction": 0.1,
+    "beta": 2.0
+   }
+  },
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "mv-f0.04-b2",
+  "model": "gp",
+  "rule": "maxvar",
+  "epsilon": 0.15,
+  "rule_options": {
+   "maxvar": {
+    "top_fraction": 0.04,
+    "beta": 2.0
+   }
+  },
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "mv-f0.04-b1",
+  "model": "gp",
+  "rule": "maxvar",
+  "epsilon": 0.15,
+  "rule_options": {
+   "maxvar": {
+    "top_fraction": 0.04,
+    "beta": 1.0
+   }
+  },
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "modes-r0.8-n10",
+  "model": "gp",
+  "rule": "modes",
+  "epsilon": 0.15,
+  "rule_options": {
+   "modes": {
+    "radius": 0.8,
+    "recent": 10
+   }
+  },
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "modes-r1-n10",
+  "model": "gp",
+  "rule": "modes",
+  "epsilon": 0.15,
+  "rule_options": {
+   "modes": {
+    "radius": 1.0,
+    "recent": 10
+   }
+  },
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "modes-r1.2-n10",
+  "model": "gp",
+  "rule": "modes",
+  "epsilon": 0.15,
+  "rule_options": {
+   "modes": {
+    "radius": 1.2,
+    "recent": 10
+   }
+  },
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "modes-r1-n30",
+  "model": "gp",
+  "rule": "modes",
+  "epsilon": 0.15,
+  "rule_options": {
+   "modes": {
+    "radius": 1.0,
+    "recent": 30
+   }
+  },
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "modes-r1.2-n30-b1",
+  "model": "gp",
+  "rule": "modes",
+  "epsilon": 0.15,
+  "rule_options": {
+   "modes": {
+    "radius": 1.2,
+    "recent": 30,
+    "beta": 1.0
+   }
+  },
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "eubo-kall",
+  "model": "gp",
+  "rule": "eubo",
+  "epsilon": 0.15,
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "eubo-k3",
+  "model": "gp",
+  "rule": "eubo",
+  "epsilon": 0.15,
+  "rule_options": {
+   "eubo": {
+    "k": 3
+   }
+  },
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "eubo-k10",
+  "model": "gp",
+  "rule": "eubo",
+  "epsilon": 0.15,
+  "rule_options": {
+   "eubo": {
+    "k": 10
+   }
+  },
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "eubo-k30",
+  "model": "gp",
+  "rule": "eubo",
+  "epsilon": 0.15,
+  "rule_options": {
+   "eubo": {
+    "k": 30
+   }
+  },
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "eubo-k10-e0",
+  "model": "gp",
+  "rule": "eubo",
+  "epsilon": 0,
+  "rule_options": {
+   "eubo": {
+    "k": 10
+   }
+  },
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "eubo-k10-e0.3-d0.99-cov",
+  "model": "gp",
+  "rule": "eubo",
+  "epsilon": 0.3,
+  "rule_options": {
+   "eubo": {
+    "k": 10
+   },
+   "explore": "coverage",
+   "epsilon_decay": 0.99
+  },
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "mix-bald50-ts50-w40",
+  "model": "gp",
+  "rule": "mix",
+  "epsilon": 0.15,
+  "rule_options": {
+   "warmup": 40,
+   "mix": {
+    "bald": 0.5,
+    "thompson": 0.5
+   }
+  },
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "mix-bald50-ts50-w20",
+  "model": "gp",
+  "rule": "mix",
+  "epsilon": 0.15,
+  "rule_options": {
+   "warmup": 20,
+   "mix": {
+    "bald": 0.5,
+    "thompson": 0.5
+   }
+  },
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "mix-bald75-ts25-w40",
+  "model": "gp",
+  "rule": "mix",
+  "epsilon": 0.15,
+  "rule_options": {
+   "warmup": 40,
+   "mix": {
+    "bald": 0.75,
+    "thompson": 0.25
+   }
+  },
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "mix-bald50-eubo50-w40",
+  "model": "gp",
+  "rule": "mix",
+  "epsilon": 0.15,
+  "rule_options": {
+   "warmup": 40,
+   "mix": {
+    "bald": 0.5,
+    "eubo": 0.5
+   }
+  },
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "mix-bald50-ucb50-w20",
+  "model": "gp",
+  "rule": "mix",
+  "epsilon": 0.15,
+  "rule_options": {
+   "warmup": 20,
+   "mix": {
+    "bald": 0.5,
+    "ucb": 0.5
+   }
+  },
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "mix-bald50-modes50-w40",
+  "model": "gp",
+  "rule": "mix",
+  "epsilon": 0.15,
+  "rule_options": {
+   "warmup": 40,
+   "mix": {
+    "bald": 0.5,
+    "modes": 0.5
+   }
+  },
+  "model_options": {
+   "evidence": "hessian"
+  }
+ }
 ]
