@@ -166,6 +166,11 @@ many simulated tastes partly use measurements the PCA misses.
   - `preferences.mjs`: Bradley–Terry, ranking lists, shortlist link and view.
   - `explorer.mjs`: axis menus, the neighbors panel.
   - `scatter.mjs`: the canvas chart.
+  - `gp.mjs`: browser port of the `gp` model in `bench/model.py` (discrete grid, argmax; not wired
+    into the page yet). `voices-model.mjs`: its inputs from `voices.json` and votes as comparisons.
+    Parity: `bench/export_parity.py` writes `tests/fixtures/gp-parity-*.json` for
+    `tests/gp.test.mjs`; `scripts/check_gp_parity.mjs` runs the same check on the real pool, and
+    `scripts/time_gp.mjs` times it.
 - `scripts/` (Python):
   - `serve_listener.py`: the local server (see Run).
   - `clac_archive.py`: inspect or extract from the CLAC ZIP, local or over HTTP ranges.
