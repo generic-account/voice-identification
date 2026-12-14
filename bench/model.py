@@ -28,7 +28,8 @@ bench/tests/test_model.py). Each option is independent:
 - learn_mix=True  linear, per-voice (nugget) and, if present, additive and PC/raw
                   shares fitted as continuous hyperparameters (gp only).
 - lapse="fit"     lapse chosen from LAPSES by evidence at each refit; or a float.
-- evidence=      "hessian" for optional models, "fisher" for the pilot.
+- evidence=      "hessian" for optional models, "fisher" for the pilot, or
+                  "ep" for expectation propagation at refits.
 - average="bma"   mixture over the best settings by evidence plus log prior.
 - inputs=         "pc10" (default), "raw", "pc10+raw", "rawpca<k>" (gp only).
                   "pc10+raw" uses equal block weights unless learn_mix is on.
@@ -47,10 +48,14 @@ How a refit works when any option is on (`Model._refit_options`):
    learn_mix frees log scale within the pilot scale limits, share logits and
    the split logit. Projected L-BFGS uses the analytic gradient and starts at
    whichever scores better between the previous fit and the grid setting.
+   With EP, optimize using the Hessian gradient, then score the resulting
+   candidates and the grid starting point using EP.
 3. Choice: argmax keeps the fitted setting. BMA uses the discrete candidates
    or, after continuous fitting, a small grid around the fit. It keeps up to
    `bma_max` candidates with weight > `bma_min` (at least one) and reweights
    retained posteriors by exp(evidence + log prior) each trial.
+   For EP, BMA weights use EP scores at refits and Hessian evidence on
+   intervening trials. All predictions use the Laplace fit and Fisher factors.
 
 The browser port needs Cholesky, triangular solves, stable normal tails for
 zero lapse, and projected L-BFGS. The sparse difference
@@ -69,6 +74,7 @@ from scipy.linalg import LinAlgWarning, cho_solve, cholesky, solve, solve_triang
 from scipy.linalg.lapack import dpotri
 from scipy.special import log_ndtr, ndtr
 
+from .ep import fit_ep
 from .voices import standardize
 
 MODEL_LAPSE = 0.04
@@ -694,8 +700,8 @@ def _lbfgs_box(fun, x, lower, upper, iterations, start):
 class Model:
     """Refit a kernel family by evidence as comparisons arrive.
 
-    evidence_fallbacks counts evaluations that used Fisher information
-    because the observed mode precision was not positive definite.
+    evidence_fallbacks counts evaluations that fell back to Hessian after EP
+    failed, or to Fisher when observed mode precision was not positive definite.
     """
 
     REFIT_AT = {10, 20, 30, 45, 60, 80, 100, 130, 160, 200, 250, 300, 350, 400}
@@ -716,8 +722,8 @@ class Model:
                 raise ValueError(f"lapse must be a number or 'fit', not {lapse!r}")
         elif not _valid_lapse(lapse):
             raise ValueError(f"invalid lapse {lapse!r}: expected zero or a normal probability")
-        if evidence not in (None, "hessian", "fisher"):
-            raise ValueError(f"evidence must be 'hessian' or 'fisher', got {evidence!r}")
+        if evidence not in (None, "hessian", "fisher", "ep"):
+            raise ValueError(f"evidence must be 'hessian', 'fisher' or 'ep', got {evidence!r}")
         if family != "gp" and (ard or learn_mix or additive or inputs != "pc10"):
             raise ValueError("ard, learn_mix, additive and inputs apply to the gp family only")
         self.options = dict(ard=bool(ard), learn_mix=bool(learn_mix), lapse=lapse, average=average,
@@ -903,8 +909,8 @@ class Model:
         if refit:
             self.refit(f, s, y)
             return
-        # Only BMA weights read per-update evidence; a single member skips the Hessian.
-        evidence = self.evidence if len(self.members) > 1 else "fisher"
+        # Only BMA weights read per-update evidence. EP runs at refits only.
+        evidence = self._laplace_evidence() if len(self.members) > 1 else "fisher"
         for member in self.members:
             member.KA = np.column_stack([member.KA, member.K[:, first] - member.K[:, second]])
             member.posterior = Posterior(member.K, member.KA, f, s, y,
@@ -912,7 +918,10 @@ class Model:
                                          evidence=evidence, on_fallback=self._count_evidence_fallback)
         self._publish()
 
-    def _set_members(self, hypers, f, s, y, modes=None, priors=None):
+    def _laplace_evidence(self):
+        return "hessian" if self.evidence == "ep" else self.evidence
+
+    def _set_members(self, hypers, f, s, y, modes=None, priors=None, refit_scores=None):
         previous = {_key(m.hyper): m for m in self.members}
         members = []
         for hyper in hypers:
@@ -923,7 +932,10 @@ class Model:
             warm = None if modes is None else modes[key]
             member.posterior = Posterior(member.K, member.KA, f, s, y,
                                          warm=warm, lapse=member.lapse, fast=True,
-                                         evidence=self.evidence, on_fallback=self._count_evidence_fallback)
+                                         evidence=self._laplace_evidence() if refit_scores is None else "fisher",
+                                         on_fallback=self._count_evidence_fallback)
+            if refit_scores is not None:
+                member.posterior.evidence = refit_scores[key]
             member.log_prior = 0.0 if priors is None else priors[key]
             members.append(member)
         self.members = members
@@ -941,6 +953,26 @@ class Model:
         self.hyper = {**self.members[best].hyper,
                       "lapse": self.posterior.lapse,
                       "bma": [{"weight": float(w), **m.hyper} for w, m in zip(weights, self.members)]}
+
+    def _refit_score(self, Kg, y, lapse, fit):
+        if self.evidence == "ep":
+            try:
+                ep = fit_ep(Kg, y, lapse)
+            except np.linalg.LinAlgError:
+                pass
+            else:
+                if ep.converged:
+                    return ep.log_evidence
+            self._count_evidence_fallback()
+
+        method = self._laplace_evidence()
+        evidence, observed = _evidence_at_mode(Kg, fit, method)
+        if method == "hessian" and observed is None:
+            if self.evidence != "ep":
+                self._count_evidence_fallback()
+            # The Fisher fallback ranks below candidates with valid curvature.
+            evidence -= FALLBACK_PENALTY
+        return evidence
 
     def _refit_options(self, f, s, y):
         data = _Data(f, s, y)
@@ -961,12 +993,7 @@ class Model:
                 start = None if warm is None else warm * (warm_scale / scale) ** 2
                 lapse = hyper["lapse"]
                 fit = _fit_mode(Kg, data.y, start, lapse, fast=True)
-                fell_back = []
-                evidence, _ = _evidence_at_mode(Kg, fit, self.evidence, lambda: fell_back.append(1))
-                if fell_back:
-                    # Fisher evidence is biased toward high lapse and scale; rank it last.
-                    self._count_evidence_fallback()
-                    evidence -= FALLBACK_PENALTY
+                evidence = self._refit_score(Kg, data.y, lapse, fit)
                 warm = fit[0]
                 evaluated[key] = (evidence, hyper)
                 modes[key] = warm
@@ -1026,7 +1053,8 @@ class Model:
             selected = ranked[:1]
         chosen = [evaluated[key][1] for key in (selected or ranked[:1])]
         self._lapse_now = chosen[0]["lapse"]
-        self._set_members(chosen, f, s, y, modes, priors)
+        scores = {key: evaluated[key][0] for key in evaluated} if self.evidence == "ep" else None
+        self._set_members(chosen, f, s, y, modes, priors, scores)
 
     # ---- continuous stage --------------------------------------------------------
 
@@ -1034,6 +1062,8 @@ class Model:
         theta, center, sd, lower, upper = self._fit_continuous(data, base, warm)
         optimum = self._from_theta(theta, base)
         candidates = [(optimum, theta)]
+        if self.evidence == "ep":
+            candidates.append((self._from_theta(center, base), center))
         extras = [{}]
         if averaging:
             learn_mix = self.options["learn_mix"]
@@ -1141,8 +1171,9 @@ class Model:
         fit = _fit_mode(Kg, data.y, state.get("a"), lapse, fast=True)
         a, g, _, _, fisher = fit
         state["a"] = a
-        fisher_factor = _fisher_factor(Kg, fisher) if self.evidence == "fisher" else None
-        evidence, observed = _evidence_at_mode(Kg, fit, self.evidence,
+        method = self._laplace_evidence()
+        fisher_factor = _fisher_factor(Kg, fisher) if method == "fisher" else None
+        evidence, observed = _evidence_at_mode(Kg, fit, method,
                                                self._count_evidence_fallback, fisher_factor)
         curvature, slope, log_fisher_slope = curvature_terms(g, data.y, lapse)
         if observed is not None:

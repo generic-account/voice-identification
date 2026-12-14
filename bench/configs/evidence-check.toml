@@ -1,0 +1,14 @@
+# Five tune reps per family and SNR, all true lapses and comparison counts.
+command = 'OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 "$BURST_ENV/venv/bin/python" -m bench.evidence_check --out "$BURST_OUT/results.jsonl" --workers 1 {args}'
+tasks = [
+  { args = "--families monotone --snr 0 --lapses 0 0.03 0.08 0.15 --trials 40 100 200 --reps 5 --first-rep 0" },
+  { args = "--families monotone --snr 3 --lapses 0 0.03 0.08 0.15 --trials 40 100 200 --reps 5 --first-rep 0" },
+  { args = "--families peak --snr 0 --lapses 0 0.03 0.08 0.15 --trials 40 100 200 --reps 5 --first-rep 0" },
+  { args = "--families peak --snr 3 --lapses 0 0.03 0.08 0.15 --trials 40 100 200 --reps 5 --first-rep 0" },
+  { args = "--families multi --snr 0 --lapses 0 0.03 0.08 0.15 --trials 40 100 200 --reps 5 --first-rep 0" },
+  { args = "--families multi --snr 3 --lapses 0 0.03 0.08 0.15 --trials 40 100 200 --reps 5 --first-rep 0" },
+  { args = "--families null --snr 0 --lapses 0 0.03 0.08 0.15 --trials 40 100 200 --reps 5 --first-rep 0" },
+  { args = "--families null --snr 3 --lapses 0 0.03 0.08 0.15 --trials 40 100 200 --reps 5 --first-rep 0" },
+  { args = "--families offpca --snr 0 --lapses 0 0.03 0.08 0.15 --trials 40 100 200 --reps 5 --first-rep 0" },
+  { args = "--families offpca --snr 3 --lapses 0 0.03 0.08 0.15 --trials 40 100 200 --reps 5 --first-rep 0" },
+]
