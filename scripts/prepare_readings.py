@@ -23,7 +23,7 @@ SCHEMA = 1
 QUALITY_NAMES = (
     "noise_floor_dbfs", "snr_db", "bandwidth_hz", "noise_tilt_db_per_octave",
     "clipping_fraction", "dc_offset_fs", "hum_50_db", "hum_60_db",
-    "modulation_ratio_db", "speech_level_dbfs",
+    "modulation_ratio_db", "speech_level_dbfs", "log2_original_rate_khz",
 )
 
 
@@ -95,6 +95,8 @@ def describe(audio, rate):
         noise_floor, db(max(noise_power, speech_power - noise_power)) - noise_floor,
         bandwidth, noise_tilt, np.mean(np.abs(audio) >= 32767 / 32768), audio.mean(),
         hum_50, hum_60, db(slow) - db(fast), db(speech_power),
+        # CLAC mixes 8, 16, 44.1 and 48 kHz files; the original rate is itself a device trace.
+        math.log2(rate / 1000),
     )
     return dict(zip(QUALITY_NAMES, map(float, values), strict=True))
 
@@ -126,7 +128,7 @@ def prepare_voice(voice, *, archive, archive_lock, output):
         relative = f"{task}/{voice}.flac"
         destination = output / relative
         state_path = output / ".state" / task / f"{voice}.json"
-        fingerprint = [SCHEMA, source.CRC, source.file_size]
+        fingerprint = [SCHEMA, QUALITY_NAMES[-1], source.CRC, source.file_size]
         try:
             state = json.loads(state_path.read_text(encoding="utf-8"))
             if state["source"] == fingerprint and destination.stat().st_size == state["reading"]["bytes"]:
@@ -139,8 +141,9 @@ def prepare_voice(voice, *, archive, archive_lock, output):
         with archive_lock:
             wav = archive.read(source)
         audio, rate = sf.read(io.BytesIO(wav), dtype="float32", always_2d=True)
-        if not len(audio) or rate < RATE:
-            raise ValueError(f"{source.filename}: expected nonempty audio at {RATE} Hz or above")
+        if not len(audio):
+            raise ValueError(f"{source.filename}: expected nonempty audio")
+        # A few readings are 8 kHz; upsampling keeps them usable and the descriptors flag them.
         # CLAC is mono. Measure and resample at the file's actual sample rate.
         audio = audio.mean(axis=1)
         quality = describe(audio, rate)
