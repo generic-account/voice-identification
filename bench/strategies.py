@@ -685,23 +685,25 @@ class Selector:
         keep = ~self.asked[self.pair_indices(eligible[a], eligible[b])]
         a, b = a[keep], b[keep]
         if not len(a):
-            return None
+            return self.ucb_pair(model, beta=KNOBS["ucb"]["beta"].default)
 
         uncertain = (counts > 0) & (counts < draws)
+        info = np.zeros(len(a))
         if uncertain.any():
             # Each draw has only k members. Keep the indicator matrix sparse for the pair batches.
             members_by_voice = csr_matrix(membership[:, uncertain].T, dtype=float)
             uncertain_counts = counts[uncertain]
-            info = np.empty(len(a))
             for start in range(0, len(a), TOPK_PAIR_BATCH):
                 block = slice(start, start + TOPK_PAIR_BATCH)
                 # The latent difference already has the unit-noise scale of the model's probit.
                 likelihood = lapse / 2 + (1 - lapse) * ndtr(f[:, a[block]] - f[:, b[block]])
                 info[block] = membership_information(likelihood, members_by_voice, uncertain_counts)
-            best = int(np.argmax(info))
-        else:
-            best = int(self.rng.integers(len(a)))   # all candidates have zero information
-        return eligible[a[best]], eligible[b[best]]
+        a, b = eligible[a], eligible[b]
+        if info.max() <= 1e-9:
+            info = bald(posterior.mean[a] - posterior.mean[b], posterior.pair_variance(a, b),
+                        self.lapse())
+        best = int(np.argmax(info))
+        return a[best], b[best]
 
     def area_groups(self, f, mean, radius):
         """Each draw's group is the area of its winner. Areas with fewer than MIN_GROUP wins
@@ -802,11 +804,14 @@ def binary_entropy(p):
 
 
 def membership_information(likelihood, members_by_voice, counts):
-    """Sum I(answer; voice in top k) over uncertain voices, in bits for each pair.
+    """Bias-corrected sum of I(answer; voice in top k), in bits for each pair.
 
     By symmetry of mutual information this is the expected drop in summed membership entropy.
-    Condition on membership instead of the answer so even a certain answer needs no division by
-    its probability. Member columns and likelihood rows describe the same posterior draws.
+    Conditional on the draw likelihoods and each voice's membership count, the null makes its
+    members a uniform subset. The second-order entropy expansion gives the same bias for any
+    count, var(likelihood) / (2 * (draws - 1) * mean * (1 - mean) * ln(2)). A group of size one
+    has no within-group variance estimate for a jackknife, and its entropy expansion is least
+    accurate. Average over its possible draws to subtract the exact null bias in that case.
     """
     draws = len(likelihood)
     total = likelihood.sum(axis=0)
@@ -820,8 +825,20 @@ def membership_information(likelihood, members_by_voice, counts):
         tiny = np.finfo(p.dtype).tiny
         return sizes @ (-p * np.log2(np.maximum(p, tiny)) - q * np.log2(np.maximum(q, tiny)))
 
+    mean = total / draws
+    entropy = binary_entropy(mean)
     conditional = weighted_entropy(inside, counts) + weighted_entropy(total - inside, outside_counts)
-    return len(counts) * binary_entropy(total / draws) - conditional / draws
+    answer_variance = mean * (1 - mean)
+    null_bias = np.divide(likelihood.var(axis=0), 2 * (draws - 1) * np.log(2) * answer_variance,
+                          out=np.zeros_like(mean), where=answer_variance > 0)
+    singletons = np.count_nonzero((counts == 1) | (outside_counts == 1))
+    bias = (len(counts) - singletons) * null_bias
+    if singletons:
+        rest = binary_entropy(np.clip((total - likelihood) / (draws - 1), 0, 1))
+        singleton_entropy = (binary_entropy(likelihood) + (draws - 1) * rest).mean(axis=0) / draws
+        bias += singletons * (entropy - singleton_entropy)
+    # Keep signed estimates so averaging under the null does not reintroduce a positive bias.
+    return len(counts) * entropy - conditional / draws - bias
 
 
 def value_groups(f):

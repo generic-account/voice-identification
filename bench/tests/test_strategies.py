@@ -207,6 +207,12 @@ class TopKInfoTest(unittest.TestCase):
         def sample_many(self, rng, prior_root, count):
             return self.draws, np.full(count, self.lapse)
 
+        def covariance(self):
+            return np.cov(self.draws, rowvar=False, ddof=0)
+
+        def pair_variance(self, first, second):
+            return (self.draws[:, first] - self.draws[:, second]).var(axis=0)
+
     class ToyModel:
         def prior_root(self):
             return None
@@ -215,8 +221,8 @@ class TopKInfoTest(unittest.TestCase):
         self.model = self.ToyModel()
         self.model.posterior = self.ToyPosterior()
 
-    def selector(self, epsilon=0, candidates=5):
-        strategy = strategy_for("topk-info", {"k": 2, "draws": 4, "candidates": candidates}, epsilon)
+    def selector(self, epsilon=0, candidates=5, k=2):
+        strategy = strategy_for("topk-info", {"k": k, "draws": 4, "candidates": candidates}, epsilon)
         return Selector(strategy, 5, np.random.default_rng(4))
 
     def test_pair_involves_the_voice_that_crosses_the_top_k_boundary(self):
@@ -241,18 +247,36 @@ class TopKInfoTest(unittest.TestCase):
                     selector.record(i, j)
                 self.assertIsNone(selector.next_pair(self.model, 3))
 
-    def test_score_matches_reweighting_membership_by_each_answer(self):
-        likelihood = np.array([[0.8, 0.0, 0.1], [0.6, 0.0, 0.4], [0.3, 0.0, 0.8], [0.2, 0.0, 0.3]])
-        membership = np.array([[True, True], [True, False], [False, True], [False, True]])
-        prior = binary_entropy(membership.mean(axis=0)).sum()
-        expected = np.full(likelihood.shape[1], prior)
-        for i, probability in enumerate(likelihood.T):
-            for weights in (probability, 1 - probability):
-                if weights.sum():
-                    after = np.average(membership, axis=0, weights=weights)
-                    expected[i] -= weights.mean() * binary_entropy(after).sum()
-        np.testing.assert_allclose(membership_information(likelihood, membership.T, membership.sum(axis=0)),
-                                   expected, atol=1e-14)
+    def test_exhausted_pool_uses_ucb(self):
+        selector = self.selector(candidates=2)
+        selector.record(0, 1)
+        ucb_pair = selector.ucb_pair(self.model, beta=KNOBS["ucb"]["beta"].default)
+        self.assertEqual(set(selector.next_pair(self.model, 0)), set(ucb_pair))
+
+    def test_agreed_membership_uses_bald_within_the_pool(self):
+        # Every voice makes the shortlist in every draw, and voice 4 makes (3, 4) the BALD winner.
+        selector = self.selector(k=5)
+        self.assertEqual(set(selector.next_pair(self.model, 0)), {3, 4})
+
+    def test_independent_memberships_have_zero_mean_information(self):
+        rng = np.random.default_rng(29)
+        draws, replicates = 256, 1024
+        # Give some voices rare memberships and others frequent memberships, with 10 per draw.
+        scores = rng.normal(size=(draws, 200)) - np.linspace(0, 4, 200)
+        membership = np.zeros(scores.shape, dtype=bool)
+        membership[np.arange(draws)[:, None], np.argpartition(-scores, 9, axis=1)[:, :10]] = True
+        counts = membership.sum(axis=0)
+        uncertain = (0 < counts) & (counts < draws)
+        likelihood = 0.02 + 0.96 * ndtr(rng.normal(scale=0.55, size=(draws, replicates)))
+        info = membership_information(likelihood, membership[:, uncertain].T, counts[uncertain])
+        self.assertLess(abs(info.mean()), 4 * info.std(ddof=1) / np.sqrt(replicates))
+
+    def test_singleton_correction_centers_all_possible_memberships(self):
+        likelihood = np.array([[0.8, 0.0, 1.0], [0.6, 0.0, 1.0], [0.3, 0.0, 1.0], [0.2, 0.0, 1.0]])
+        scores = [membership_information(likelihood, member[None, :], np.array([1]))
+                  for member in np.eye(len(likelihood), dtype=bool)]
+        self.assertGreater(max(score[0] for score in scores), 0)
+        np.testing.assert_allclose(np.mean(scores, axis=0), 0, atol=1e-14)
 
     def test_batched_draws_match_single_draws_and_keep_component_lapses(self):
         models = [Model(Kernels(make_points(10)), "gp", lapse=lapse) for lapse in (0.04, 0.25)]

@@ -1,12 +1,16 @@
 # Six high-memory Colab tasks, with eight single-threaded benchmark workers per task.
-# Tune reps start at 41, with 24 reps per family and SNR and 48 for multi.
-# The largest tasks have 768 sessions. The local k=20 timing reached 200 comparisons
-# in 30 s. At 3x that time per session, the largest task takes about 2.4 hours on 8 workers.
+# Tune reps start at 41, with seven reps per family and SNR and 14 for multi.
+# At 200 comparisons the local k=20 runs took 38 s (256 draws) and 78 s (1024 draws).
+# The page rule with ceilings took 19 s, and the mixes took 57 s (k=10) and 58 s (k=20).
+# The largest tasks have 392 sessions. At 3x local timings on eight workers this is
+# 56 * (19 + 2*38 + 2*78 + 57 + 58) * 3 / 8 = 7686 s (2.14 h).
+command = 'OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 timeout 3h "$BURST_ENV/venv/bin/python" -m bench.run --out "$BURST_OUT/results.jsonl" {args}'
+
 tasks = [
-  { args = "--config bench/configs/round3-topk-tune.json --seed-set tune --reps 24 --first-rep 41 --budget 200 --snr 0 1 2 3 --workers 8 --families null monotone" },
-  { args = "--config bench/configs/round3-topk-tune.json --seed-set tune --reps 24 --first-rep 41 --budget 200 --snr 0 1 2 3 --workers 8 --families threshold peak" },
-  { args = "--config bench/configs/round3-topk-tune.json --seed-set tune --reps 24 --first-rep 41 --budget 200 --snr 0 1 2 3 --workers 8 --families multi --family-reps multi=2" },
-  { args = "--config bench/configs/round3-topk-tune.json --seed-set tune --reps 24 --first-rep 41 --budget 200 --snr 0 1 2 3 --workers 8 --families ridge interaction" },
-  { args = "--config bench/configs/round3-topk-tune.json --seed-set tune --reps 24 --first-rep 41 --budget 200 --snr 0 1 2 3 --workers 8 --families offpca idiosyncratic" },
-  { args = "--config bench/configs/round3-topk-tune.json --seed-set tune --reps 24 --first-rep 41 --budget 200 --snr 0 1 2 3 --workers 8 --families shared" },
+  { args = "--config bench/configs/round3-topk-tune.json --seed-set tune --reps 7 --first-rep 41 --budget 200 --snr 0 1 2 3 --workers 8 --families null monotone" },
+  { args = "--config bench/configs/round3-topk-tune.json --seed-set tune --reps 7 --first-rep 41 --budget 200 --snr 0 1 2 3 --workers 8 --families threshold peak" },
+  { args = "--config bench/configs/round3-topk-tune.json --seed-set tune --reps 7 --first-rep 41 --budget 200 --snr 0 1 2 3 --workers 8 --families multi --family-reps multi=2" },
+  { args = "--config bench/configs/round3-topk-tune.json --seed-set tune --reps 7 --first-rep 41 --budget 200 --snr 0 1 2 3 --workers 8 --families ridge interaction" },
+  { args = "--config bench/configs/round3-topk-tune.json --seed-set tune --reps 7 --first-rep 41 --budget 200 --snr 0 1 2 3 --workers 8 --families offpca idiosyncratic" },
+  { args = "--config bench/configs/round3-topk-tune.json --seed-set tune --reps 7 --first-rep 41 --budget 200 --snr 0 1 2 3 --workers 8 --families shared" },
 ]
