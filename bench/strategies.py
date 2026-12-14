@@ -4,22 +4,73 @@ Active rules score every possible pair of the 857 voices (about 367,000) each tr
 A share of random pairs (epsilon) guards against a wrong model steering the search.
 """
 
-from dataclasses import dataclass
+import json
+from dataclasses import dataclass, field, fields
+from math import isfinite
+from pathlib import Path
 
 import numpy as np
 
 from scipy.special import entr, ndtr
 
 BALD_C = np.sqrt(np.pi * np.log(2) / 2)
+PAIR_RULES = ("random", "coverage", "bald", "thompson", "eubo")
+RULES = (*PAIR_RULES, "hybrid", "mix")
 
 
 @dataclass(frozen=True)
 class Strategy:
     name: str
     model: str          # kernel family, see model.py
-    rule: str           # random, coverage, bald, thompson, eubo, hybrid
+    rule: str
     epsilon: float = 0.15
     warmup: int = 40    # hybrid: information-gain trials before mixing in top-finding
+    model_options: dict = field(default_factory=dict)
+    rule_options: dict = field(default_factory=dict)
+
+    def __post_init__(self):
+        if not isinstance(self.name, str) or not self.name:
+            raise ValueError("strategy name must be a nonempty string")
+        if not isinstance(self.model, str) or not self.model:
+            raise ValueError("model must be a nonempty family name")
+        if self.rule not in RULES:
+            raise ValueError(f"unknown rule {self.rule!r}")
+        if not number(self.epsilon) or not 0 <= self.epsilon <= 1:
+            raise ValueError("epsilon must be between 0 and 1")
+        if not isinstance(self.model_options, dict):
+            raise ValueError("model_options must be an object")
+        check_keys(self.rule_options, {"warmup", "mix", "schedule"}, "rule_options")
+        warmup = self.rule_options.get("warmup", self.warmup)
+        if type(warmup) is not int or warmup < 0 or type(self.warmup) is not int or self.warmup < 0:
+            raise ValueError("warmup must be a nonnegative integer")
+        schedule = self.rule_options.get("schedule", [])
+        if not isinstance(schedule, list):
+            raise ValueError("schedule must be a list of stages")
+        previous = -1
+        for stage in schedule:
+            check_keys(stage, {"start", "rule"}, "schedule stage")
+            start, rule = stage.get("start"), stage.get("rule")
+            if type(start) is not int or start <= previous or rule not in RULES:
+                raise ValueError("schedule needs increasing nonnegative starts and valid rules")
+            previous = start
+        if self.rule == "mix" or "mix" in self.rule_options or any(s["rule"] == "mix" for s in schedule):
+            mix = self.rule_options.get("mix")
+            check_keys(mix, set(PAIR_RULES), "mix")
+            if (not all(number(weight) and weight >= 0 for weight in mix.values())
+                    or not 0 < sum(mix.values()) < float("inf")):
+                raise ValueError("mix weights must be nonnegative with a finite positive sum")
+
+
+def number(value):
+    return type(value) in (int, float) and isfinite(value)
+
+
+def check_keys(options, allowed, label):
+    if not isinstance(options, dict):
+        raise ValueError(f"{label} must be an object")
+    unknown = options.keys() - allowed
+    if unknown:
+        raise ValueError(f"unknown {label} keys: {', '.join(sorted(unknown))}")
 
 
 STRATEGIES = {s.name: s for s in [
@@ -36,9 +87,36 @@ STRATEGIES = {s.name: s for s in [
 ]}
 
 
+def load_strategies(path):
+    """Read a named registry in config order, with defaults filled in by Strategy."""
+    configs = json.loads(Path(path).read_text())
+    if not isinstance(configs, list) or not configs:
+        raise ValueError("config must be a nonempty list of strategies")
+    registry = {}
+    required = {"name", "model", "rule"}
+    allowed = {field.name for field in fields(Strategy)}
+    for config in configs:
+        check_keys(config, allowed, "strategy")
+        if missing := required - config.keys():
+            raise ValueError(f"missing strategy keys: {', '.join(sorted(missing))}")
+        strategy = Strategy(**config)
+        if strategy.name in registry:
+            raise ValueError(f"duplicate strategy name {strategy.name!r}")
+        json.dumps(strategy.model_options, allow_nan=False)
+        registry[strategy.name] = strategy
+    return registry
+
+
 class Selector:
     def __init__(self, strategy, n, rng):
         self.strategy, self.n, self.rng = strategy, n, rng
+        options = strategy.rule_options
+        self.warmup = options.get("warmup", strategy.warmup)
+        self.schedule = options.get("schedule", [])
+        if "mix" in options:
+            self.mix_rules = sorted(options["mix"])
+            weights = np.array([options["mix"][rule] for rule in self.mix_rules], dtype=float)
+            self.mix_probabilities = weights / weights.sum()
         # Each unordered pair once: i < j, flattened.
         self.pair_i, self.pair_j = np.triu_indices(n, 1)
         self.flat = self.pair_i * n + self.pair_j   # positions in a raveled n x n matrix
@@ -60,10 +138,18 @@ class Selector:
     def next_pair(self, model, trial):
         s = self.strategy
         rule = s.rule
-        if rule not in ("random", "coverage") and self.rng.random() < s.epsilon:
+        for stage in self.schedule:
+            if trial < stage["start"]:
+                break
+            rule = stage["rule"]
+        if rule == "mix" and trial < self.warmup:
+            rule = "bald"
+        elif rule not in ("random", "coverage") and self.rng.random() < s.epsilon:
             rule = "random"
         if rule == "hybrid":
-            rule = "bald" if trial < s.warmup else ["thompson", "eubo", "bald"][trial % 3]
+            rule = "bald" if trial < self.warmup else ["thompson", "eubo", "bald"][trial % 3]
+        if rule == "mix":
+            rule = self.rng.choice(self.mix_rules, p=self.mix_probabilities)
         if rule == "random":
             return self.random_pair()
         if rule == "coverage":

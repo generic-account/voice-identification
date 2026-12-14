@@ -6,6 +6,7 @@ taste on the 88 raw measurements, which the components only partly capture.
 
 import json
 from dataclasses import dataclass
+from os import environ
 from pathlib import Path
 from statistics import NormalDist
 
@@ -37,7 +38,19 @@ def standardize(matrix):
     return matrix / spread
 
 
-def load_pool(path=VOICES):
+def voice_path():
+    if "BENCH_VOICES" in environ:
+        return Path(environ["BENCH_VOICES"])
+    if "BURST_DATA" in environ:
+        path = Path(environ["BURST_DATA"]) / "voices" / "voices.json"
+        if path.is_file():
+            return path
+    return VOICES
+
+
+def load_pool(path=None):
+    if path is None:
+        path = voice_path()
     data = json.loads(Path(path).read_text())
     axes = data["axes"]
     pc_index = [i for i, axis in enumerate(axes) if axis["group"] == "PCA"]

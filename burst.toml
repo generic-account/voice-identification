@@ -1,0 +1,16 @@
+[env]
+setup = '(test -x "$BURST_ENV/venv/bin/python" || python3 -m venv "$BURST_ENV/venv") && "$BURST_ENV/venv/bin/python" -m pip install -q -r requirements-bench.txt'
+files = ["requirements-bench.txt"]
+
+[run]
+command = 'OPENBLAS_NUM_THREADS=1 "$BURST_ENV/venv/bin/python" -m bench.run --out "$BURST_OUT/results.jsonl" {args}'
+timeout = 14400
+parallel = 1
+data = ["voices"]
+exclude = ["data/*", "web/*", "docs/*", "tests/*"]
+
+[colab]
+high_mem = true
+
+[agents]
+read = ["data/explorer"]

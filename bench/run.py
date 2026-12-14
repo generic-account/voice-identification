@@ -9,36 +9,62 @@ Rows are appended per finished session; a rerun skips sessions already in the fi
 """
 
 import argparse
+import hashlib
 import json
 import os
-
-os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")  # one thread per worker process
+import shlex
+import sys
 import time
+from dataclasses import asdict
 from multiprocessing import Pool as Workers
 from pathlib import Path
+
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")  # one thread per worker process
 
 import numpy as np
 
 from .listeners import FAMILIES, SIGNAL_TO_NOISE, make_listener
-from .model import Kernels, Model
-from .strategies import STRATEGIES, Selector
-from .voices import load_pool
+from .model import Kernels, Model, matern52
+from .results import SEED_SETS, read_rows, resume_key
+from .strategies import STRATEGIES, Selector, load_strategies
+from .voices import load_pool, standardize
 
 CHECKPOINTS = [10, 25, 50, 100, 150, 200, 300, 400]
 HELD_OUT_PAIRS = 3000
 SHORTLIST = 10
+SPACINGS = (0.4, 0.6, 0.8, 1.0)
+NEIGHBORS = (10, 20)
+# These IDs are part of the archived pilot's random streams.
+PILOT_SELECTORS = {
+    "random": 0, "coverage": 1, "item-coverage": 2, "ideal-bald": 3,
+    "quad-bald": 4, "gp-bald": 5, "gp-thompson": 6, "gp-eubo": 7,
+    "gp-hybrid": 8, "gp-bald-pure": 9,
+}
 
 _state = {}
+
+
+def pc_distance(x):
+    squared = (x * x).sum(axis=1)
+    return np.sqrt(np.maximum(squared[:, None] + squared[None, :] - 2 * x @ x.T, 0))
 
 
 def setup():
     pool = load_pool()
     kernels = Kernels(pool.pcs)
-    x = pool.pcs
-    squared = (x * x).sum(axis=1)
-    distance = np.sqrt(np.maximum(squared[:, None] + squared[None, :] - 2 * x @ x.T, 0))
-    _state.update(pool=pool, kernels=kernels, distance=distance,
-                  spacing=0.4 * kernels.median_distance)
+    distance = pc_distance(pool.pcs)
+    neighbors = distance.copy()
+    np.fill_diagonal(neighbors, np.inf)
+    neighbors = np.argsort(neighbors, axis=1, kind="stable")[:, :min(max(NEIGHBORS), len(neighbors) - 1)]
+
+    x = standardize(np.column_stack([pool.pcs, pool.raw]))
+    raw_distance = pc_distance(x)
+    median = np.median(raw_distance[np.triu_indices(len(x), 1)])
+    linear = x @ x.T / np.trace(x.T @ x) * len(x)
+    raw_kernels = [0.8 * matern52(raw_distance, length * median) + 0.2 * linear
+                   for length in kernels.lengths]
+    _state.update(pool=pool, kernels=kernels, distance=distance, neighbors=neighbors,
+                  spacing=0.4 * kernels.median_distance, raw_kernels=raw_kernels, ceilings={})
 
 
 def ranks(values):
@@ -60,14 +86,18 @@ def ceiling(utility):
     Cross-validated kernel ridge over the same kernels the models use. A strategy's
     Spearman is read against this, since taste outside the components is unreachable.
     """
+    kernels = _state["kernels"]
+    return ridge_ceiling(utility, (0.8 * kernels.matern[length] + 0.2 * kernels.linear
+                                  for length in kernels.lengths))
+
+
+def ridge_ceiling(utility, matrices):
     if np.std(utility) == 0:
         return float("nan")
-    kernels = _state["kernels"]
     n = len(utility)
     folds = np.random.default_rng(0).permutation(n) % 5
     best = -1.0
-    for length in kernels.lengths:
-        K = 0.8 * kernels.matern[length] + 0.2 * kernels.linear
+    for K in matrices:
         for ridge in (0.01, 0.1, 1.0):
             predicted = np.empty(n)
             for fold in range(5):
@@ -79,10 +109,9 @@ def ceiling(utility):
     return best
 
 
-def diverse_shortlist(mean, distance, spacing, size=SHORTLIST):
-    """Best voices by estimate, skipping any too close to one already listed."""
+def spaced(ranking, distance, spacing, size):
     chosen = []
-    for i in np.argsort(-mean):
+    for i in ranking:
         if all(distance[i, j] >= spacing for j in chosen):
             chosen.append(int(i))
             if len(chosen) == size:
@@ -90,7 +119,47 @@ def diverse_shortlist(mean, distance, spacing, size=SHORTLIST):
     return chosen
 
 
-def measure(listener, posterior, trial, held_out):
+def diverse_shortlist(mean, distance, spacing, size=SHORTLIST):
+    """Best voices by estimate, skipping any too close to one already listed."""
+    return spaced(np.argsort(-mean), distance, spacing, size)
+
+
+def top_up(chosen, plain):
+    seen = set(chosen)
+    return (list(chosen) + [int(i) for i in plain if i not in seen])[:SHORTLIST]
+
+
+def shortlist_variants(model, rng, legacy=None):
+    """Use the same fitted posterior for each shortlist and a separate draw stream."""
+    mean = model.posterior.mean
+    plain = np.argsort(-mean)
+    distance = _state["distance"]
+    median = _state["kernels"].median_distance
+    variants = {"plain": plain[:SHORTLIST].tolist()}
+    for spacing in SPACINGS:
+        chosen = legacy if spacing == 0.4 and legacy is not None else spaced(
+            plain, distance, spacing * median, SHORTLIST)
+        variants[f"spacing-{spacing}"] = top_up(chosen, plain)
+
+    # Resolve equal means in plain-ranking order so ties on a plateau are reproducible.
+    position = np.empty(len(plain), dtype=int)
+    position[plain] = np.arange(len(plain))
+    for k in NEIGHBORS:
+        neighbors = _state["neighbors"][:, :k]
+        maxima = (position[:, None] < position[neighbors]).all(axis=1)
+        variants[f"knn-{k}"] = top_up(plain[maxima[plain]][:SHORTLIST], plain)
+
+    root = model.prior_root()
+    wins = np.bincount([model.posterior.sample(rng, root).argmax() for _ in range(64)],
+                       minlength=len(mean))
+    winners = plain[wins[plain] > 0]
+    winners = winners[np.argsort(-wins[winners], kind="stable")]
+    variants["draws"] = top_up(spaced(winners, distance, 0.4 * median, SHORTLIST), plain)
+    return variants
+
+
+def measure(listener, model, trial, held_out, shortlist_rng):
+    posterior = model.posterior
     u = listener.utility_at(trial)
     mean = posterior.mean
     best = u.max()
@@ -114,25 +183,49 @@ def measure(listener, posterior, trial, held_out):
     if len(listener.modes) > 1:
         row["mode_coverage"] = float(np.mean([mask[diverse].any() for mask in listener.modes]))
         row["mode_coverage_plain"] = float(np.mean([mask[plain].any() for mask in listener.modes]))
+    row["shortlists"] = {}
+    for name, shortlist in shortlist_variants(model, shortlist_rng, diverse).items():
+        metrics = {"shortlist_regret": float((best - u[shortlist].max()) / gap)}
+        if len(listener.modes) > 1:
+            metrics["mode_coverage"] = float(np.mean([mask[shortlist].any() for mask in listener.modes]))
+        row["shortlists"][name] = metrics
     return row
 
 
+def seed_key(seed_set):
+    index = SEED_SETS.index(seed_set)
+    return (index,) if index else ()
+
+
+def listener_seed_sequence(family, snr_index, rep, seed_set):
+    return np.random.SeedSequence([rep, FAMILIES.index(family), snr_index], spawn_key=seed_key(seed_set))
+
+
+def selector_seed_sequence(family, snr_index, rep, seed_set, name):
+    if seed_set == "pilot" and name in PILOT_SELECTORS:
+        name_key = [PILOT_SELECTORS[name]]
+    else:
+        digest = hashlib.blake2b(name.encode(), digest_size=16).digest()
+        name_key = [int.from_bytes(digest[i:i + 4], "little") for i in range(0, len(digest), 4)]
+    return np.random.SeedSequence([rep, FAMILIES.index(family), snr_index, *name_key],
+                                  spawn_key=seed_key(seed_set))
+
+
 def session(job):
-    family, snr_index, rep, strategy_name, budget = job
+    family, snr_index, rep, strategy, budget, seed_set = job
     pool, kernels = _state["pool"], _state["kernels"]
     n = len(pool.ids)
-    seed = np.random.SeedSequence([rep, FAMILIES.index(family), snr_index])
+    seed = listener_seed_sequence(family, snr_index, rep, seed_set)
     listener_seed, answer_seed, held_seed = seed.spawn(3)
     listener = make_listener(family, SIGNAL_TO_NOISE[snr_index], pool, listener_seed, budget)
     answers = np.random.default_rng(answer_seed).random(budget)
     held_rng = np.random.default_rng(held_seed)
     first = held_rng.integers(n, size=HELD_OUT_PAIRS)
     second = (first + held_rng.integers(1, n, size=HELD_OUT_PAIRS)) % n
-    strategy = STRATEGIES[strategy_name]
-    selector_seed = np.random.SeedSequence([rep, FAMILIES.index(family), snr_index,
-                                            list(STRATEGIES).index(strategy_name)])
+    shortlist_rng = np.random.default_rng(held_seed.spawn(1)[0])
+    selector_seed = selector_seed_sequence(family, snr_index, rep, seed_set, strategy.name)
     selector = Selector(strategy, n, np.random.default_rng(selector_seed))
-    model = Model(kernels, strategy.model)
+    model = Model(kernels, strategy.model, **strategy.model_options)
     rows, started = [], time.time()
     for trial in range(budget):
         i, j = selector.next_pair(model, trial)
@@ -140,48 +233,103 @@ def session(job):
         chose_first = answers[trial] < listener.probability_first(np.array([i]), np.array([j]), trial)[0]
         model.add(i, j, chose_first)
         if trial + 1 in CHECKPOINTS:
-            rows.append(measure(listener, model.posterior, trial + 1, (first, second)))
-    base = {"family": family, "snr": listener.snr, "rep": rep, "strategy": strategy_name,
+            rows.append(measure(listener, model, trial + 1, (first, second), shortlist_rng))
+    seconds = round(time.time() - started, 1)
+    key = (seed_set, family, snr_index, rep)
+    ceilings = _state["ceilings"]
+    if key not in ceilings:
+        ceilings[key] = ceiling(listener.utility), ridge_ceiling(listener.utility, _state["raw_kernels"])
+    ceiling_pc, ceiling_raw = ceilings[key]
+    legacy_pilot = seed_set == "pilot" and strategy.name in PILOT_SELECTORS and strategy.name != "random"
+    base = {"family": family, "snr": listener.snr, "rep": rep, "strategy": strategy.name,
+            "seed_set": seed_set, "budget": budget, "strategy_config": asdict(strategy),
             "description": listener.description, "lapse": float(listener.lapse),
             "position_bias": float(listener.position_bias), "drift": float(listener.drift_size),
-            "fatigue": float(listener.fatigue), "seconds": round(time.time() - started, 1),
-            # Depends on the listener only, so one session per listener computes it.
-            "ceiling": ceiling(listener.utility) if strategy_name == "random" else None,
+            "fatigue": float(listener.fatigue), "seconds": seconds, "ceiling_raw": ceiling_raw,
+            "ceiling": None if legacy_pilot else ceiling_pc,
             "hyper": model.hyper}
+    if legacy_pilot:
+        # Preserve the pilot's random-only column and still support standalone reruns.
+        base["ceiling_pcs"] = ceiling_pc
     return [{**base, **row} for row in rows]
 
 
-def main():
+def family_multipliers(value):
+    multipliers = {}
+    for part in value.split(","):
+        family, sep, count = part.partition("=")
+        if not sep or family not in FAMILIES or family in multipliers or not count.isdecimal() or int(count) < 1:
+            raise argparse.ArgumentTypeError(f"expected unique family=positive-integer entries, got {part!r}")
+        multipliers[family] = int(count)
+    return multipliers
+
+
+def burst_arguments(argv):
+    """Burst shell-quotes {args} into one argument, so unpack that argument here."""
+    if "BURST_TASK" in os.environ and argv:
+        params = json.loads(os.environ.get("BURST_PARAMS", "{}"))
+        if argv[-1] == params.get("args"):
+            return [*argv[:-1], *shlex.split(argv[-1])]
+        if argv[-1] == "{args}":
+            return argv[:-1]
+    return argv
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--reps", type=int, default=4)
     parser.add_argument("--first-rep", type=int, default=0)
     parser.add_argument("--budget", type=int, default=200)
-    parser.add_argument("--families", nargs="*", default=FAMILIES)
-    parser.add_argument("--strategies", nargs="*", default=list(STRATEGIES))
-    parser.add_argument("--snr", nargs="*", type=int, default=list(range(len(SIGNAL_TO_NOISE))),
+    parser.add_argument("--families", nargs="+", choices=FAMILIES, default=FAMILIES)
+    parser.add_argument("--family-reps", type=family_multipliers, default={})
+    parser.add_argument("--seed-set", choices=SEED_SETS, default="pilot")
+    parser.add_argument("--config", type=Path)
+    parser.add_argument("--strategies", nargs="+")
+    parser.add_argument("--snr", nargs="+", type=int, choices=range(len(SIGNAL_TO_NOISE)),
+                        default=list(range(len(SIGNAL_TO_NOISE))),
                         help="indexes into SIGNAL_TO_NOISE")
-    parser.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 2))
+    cpus = os.cpu_count() or 1
+    parser.add_argument("--workers", type=int, default=cpus if "BURST_TASK" in os.environ else max(1, cpus - 2))
     parser.add_argument("--out", type=Path, default=Path("data/bench/results.jsonl"))
-    args = parser.parse_args()
+    args = parser.parse_args(burst_arguments(sys.argv[1:] if argv is None else argv))
+    if args.first_rep < 0 or args.reps < 1 or args.workers < 1 or args.budget < CHECKPOINTS[0]:
+        parser.error(f"need first rep ≥ 0, reps and workers ≥ 1, and budget ≥ {CHECKPOINTS[0]}")
+    try:
+        configured = load_strategies(args.config) if args.config else STRATEGIES
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+    registry = {**STRATEGIES, **configured}
+    names = list(dict.fromkeys(args.strategies or configured))
+    if unknown := set(names) - registry.keys():
+        parser.error(f"unknown strategies: {', '.join(sorted(unknown))}")
 
-    done = set()
-    if args.out.is_file():
-        for line in args.out.read_text().splitlines():
-            row = json.loads(line)
-            done.add((row["family"], SIGNAL_TO_NOISE.index(row["snr"]), row["rep"], row["strategy"]))
-    jobs = [(f, s, r, name, args.budget)
-            for r in range(args.first_rep, args.first_rep + args.reps)
-            for f in args.families for s in args.snr for name in args.strategies
-            if (f, s, r, name) not in done]
+    done = {resume_key(row) for row in read_rows(args.out)} if args.out.is_file() else set()
+    trials = [trial for trial in CHECKPOINTS if trial <= args.budget]
+    jobs = []
+    skipped = 0
+    for family in dict.fromkeys(args.families):
+        for rep in range(args.first_rep, args.first_rep + args.reps * args.family_reps.get(family, 1)):
+            for snr_index in dict.fromkeys(args.snr):
+                for name in names:
+                    strategy = registry[name]
+                    base = dict(seed_set=args.seed_set, family=family, snr=SIGNAL_TO_NOISE[snr_index],
+                                rep=rep, strategy=name, budget=args.budget, strategy_config=asdict(strategy))
+                    if all(resume_key({**base, "trial": trial}) in done for trial in trials):
+                        skipped += 1
+                    else:
+                        jobs.append((family, snr_index, rep, strategy, args.budget, args.seed_set))
     # Slow strategies first, so the pool does not end on one long straggler.
-    jobs.sort(key=lambda job: STRATEGIES[job[3]].rule in ("random", "coverage"))
-    print(f"{len(jobs)} sessions to run, {len(done)} already done", flush=True)
+    jobs.sort(key=lambda job: job[3].rule in ("random", "coverage"))
+    print(f"{len(jobs)} sessions to run, {skipped} already done", flush=True)
+    if not jobs:
+        return
     args.out.parent.mkdir(parents=True, exist_ok=True)
     started = time.time()
-    with Workers(args.workers, initializer=setup) as workers, args.out.open("a") as out:
+    with Workers(min(args.workers, len(jobs)), initializer=setup) as workers, args.out.open("a") as out:
         for count, rows in enumerate(workers.imap_unordered(session, jobs), start=1):
             for row in rows:
-                out.write(json.dumps(row) + "\n")
+                if resume_key(row) not in done:
+                    out.write(json.dumps(row) + "\n")
             out.flush()
             if count % 10 == 0 or count == len(jobs):
                 elapsed = time.time() - started

@@ -190,7 +190,7 @@ class Model:
 
     REFIT_AT = {10, 20, 30, 45, 60, 80, 100, 130, 160, 200, 250, 300, 350, 400}
 
-    def __init__(self, kernels, family):
+    def __init__(self, kernels, family, **options):
         self.kernels, self.family = kernels, family
         self.first, self.second, self.y = [], [], []
         self.set_hyper(kernels.default(family))
