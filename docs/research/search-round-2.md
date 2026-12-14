@@ -99,3 +99,26 @@ The setup:
 The reference picks a lapse near 0.1 whatever the true lapse is, so the residual misfit looks like lapse to it. Hessian picks about 0.04, and Fisher picks 0.15.
 
 EP costs about 0.03 s per candidate at T = 100 and 0.11 s at T = 200 in Python, against 0.002–0.004 s for Laplace. Whether better evidence improves the search itself is tested in the model-option round.
+
+### Tuning round 2 result (156 listeners)
+Scores regressed to the mean. The round-1 leader, tt-b0.5, fell from 0.686 to 0.628. The shift
+between rounds has an SD of 0.014, so one round's composite is good to about ±0.01. Pooled over
+both rounds, these are the top rules, all within noise of each other:
+
+| Rule | Pooled composite |
+|---|---|
+| tt-b0.5-e0.15-cov (new) | 0.658 |
+| modes-r1-n30 | 0.656 |
+| mv-f0.3-b2 | 0.655 |
+| mix-bald50-modes50-w40 | 0.654 |
+| mi-area-r0.8 | 0.653 |
+| tt-b0.5 | 0.651 |
+
+For comparison, BALD (e0.15) scores 0.628 and random 0.609. The mixes and maxvar were the most
+stable across rounds; BALD/modes scored 0.653 and then 0.655. kNN-20 and kNN-10 shortlists are
+slightly ahead of spacing on average.
+
+### Tuning round 3 (tune reps 20–22, multi 20–31)
+The 6 leaders and BALD are each run with four evidence options: Fisher (the pilot), Hessian, EP,
+and EP with fitted lapse. Random is the reference. EP with fitted lapse costs about 73 s per
+200-comparison session, against about 10 s for Hessian.
