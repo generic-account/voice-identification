@@ -235,7 +235,7 @@ def session(job):
     second = (first + held_rng.integers(1, n, size=HELD_OUT_PAIRS)) % n
     shortlist_rng = np.random.default_rng(shortlist_seed_sequence(family, snr_index, rep, seed_set))
     selector_seed = selector_seed_sequence(family, snr_index, rep, seed_set, strategy.name)
-    selector = Selector(strategy, n, np.random.default_rng(selector_seed))
+    selector = Selector(strategy, n, np.random.default_rng(selector_seed), points=pool.pcs)
     model = Model(kernels, strategy.model, **strategy.model_options)
     rows, started = [], time.perf_counter()
     for trial in range(budget):

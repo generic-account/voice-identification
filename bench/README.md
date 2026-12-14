@@ -37,7 +37,26 @@ A config file contains a JSON list, for example:
 ]
 ```
 
-With `--config`, all entries in the file run by default. Give each configuration a distinct name. In local runs, `--strategies` can select configured names or built-in strategies. Include the reference strategy in each tuning round if you want paired differences. Model options are forwarded to the model. Rule options accept a warmup length, mix weights, and an optional schedule such as `[{"start": 0, "rule": "bald"}, {"start": 40, "rule": "thompson"}]`. A schedule overrides the base rule at the specified zero-based comparison indices. The mix rule starts with BALD for the warmup length, then samples from the weights on trials that do not use epsilon exploration. The built-in hybrid retains its original cycle.
+With `--config`, all entries in the file run by default. `configs/round2-acquisition-grid.json` is an example first tuning round: a small grid for each rule family, `random` as the reference, and BALD mixes.
+
+### Pair rules and their knobs
+
+Each rule can be used alone, as a `mix` weight or in a `schedule` stage. Its knobs go in `rule_options.<rule>`, so each rule in a mix keeps its own settings, for example `"rule_options": {"mix": {"bald": 0.5, "modes": 0.5}, "modes": {"radius": 0.8}}`. Unknown knobs, bad values and knobs for a rule the strategy never uses are rejected. Defaults are in parentheses.
+
+| Rule | What it pairs | Knobs |
+|---|---|---|
+| `random`, `coverage` | a random unasked pair; the least-heard voices | none |
+| `bald` | the pair with the most information about the whole taste (exact search) | none |
+| `eubo` | the pair with the highest expected best utility (exact search) | `k` (none): at least one voice in the top k by mean |
+| `thompson` | the winner of one posterior draw against the winner of another | `temperature` (1): scales each draw's deviation from the mean; `draws` (1): with k > 1, the second voice is the one that beats the first in most of k draws |
+| `top-two-thompson` | Russo's top-two Thompson for duels: a draw's winner against a resampled, different winner | `beta` (0.5): the chance of keeping the first winner as leader; otherwise the leader is a resampled winner and the first is excluded; `temperature` (1) |
+| `thompson-vs-best` | the posterior-mean leader against a Thompson winner | `k` (1): the leader is drawn from the top k by mean; `temperature` (1) |
+| `maxinfo` | the pair with the most information about which voice is best, estimated from posterior draws among voices that win a draw | `draws` (64), `candidates` (32): pool size |
+| `ucb` | the highest mean + beta·sd against the voice with the highest UCB of the difference | `beta` (2) |
+| `maxvar` | the pair with the largest variance of the difference | `top_fraction` (1): only voices in that top share by mean + beta·sd; `beta` (2) |
+| `modes` | winners of posterior draws are clustered into areas; the two areas with the most win mass that no recent comparison linked are paired; when none remain, the leading area meets the most promising voice outside all of them | `draws` (64), `radius` (0.5, times the median voice distance in PC space), `recent` (10 comparisons), `beta` (2) |
+
+Every rule returns an unasked pair in random presentation order and falls back to the next best choice, then to a random pair. The built-in pilot strategies (`gp-thompson`, `gp-hybrid`) keep the pilot's Thompson behaviour, which plays the first draw's winner first, so archived results reproduce. `rule_options.explore` (`random` or `coverage`) sets what an epsilon trial does, and `rule_options.epsilon_decay` (1) multiplies epsilon by decay^trial. `python -m bench.time_rules --voices PATH` times one pick per rule at 400 comparisons. Posterior draws cost about 1.4 ms each, so `maxinfo` and `modes` take about 1.5 ms per draw. Keep `draws` at 80 or below to stay under 150 ms. Give each configuration a distinct name. In local runs, `--strategies` can select configured names or built-in strategies. Include the reference strategy in each tuning round if you want paired differences. Model options are forwarded to the model. Rule options accept a warmup length, mix weights, and an optional schedule such as `[{"start": 0, "rule": "bald"}, {"start": 40, "rule": "thompson"}]`. A schedule overrides the base rule at the specified zero-based comparison indices. The mix rule starts with BALD for the warmup length, then samples from the weights on trials that do not use epsilon exploration. The built-in hybrid retains its original cycle.
 
 ## Burst workflow
 
