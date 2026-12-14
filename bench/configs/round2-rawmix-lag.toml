@@ -1,0 +1,13 @@
+# Refit lag 18 for the learn_mix winner; lag 0 rows come from the final comparison (same seeds).
+tasks = [
+  { args = "--config bench/configs/round2-rawmix-lag.json --strategies mix-bald50-modes50-w40+ep-rawmix-lag18 --seed-set confirm --reps 6 --budget 400 --families null" },
+  { args = "--config bench/configs/round2-rawmix-lag.json --strategies mix-bald50-modes50-w40+ep-rawmix-lag18 --seed-set confirm --reps 6 --budget 400 --families monotone" },
+  { args = "--config bench/configs/round2-rawmix-lag.json --strategies mix-bald50-modes50-w40+ep-rawmix-lag18 --seed-set confirm --reps 6 --budget 400 --families threshold" },
+  { args = "--config bench/configs/round2-rawmix-lag.json --strategies mix-bald50-modes50-w40+ep-rawmix-lag18 --seed-set confirm --reps 6 --budget 400 --families peak" },
+  { args = "--config bench/configs/round2-rawmix-lag.json --strategies mix-bald50-modes50-w40+ep-rawmix-lag18 --seed-set confirm --reps 6 --budget 400 --families multi" },
+  { args = "--config bench/configs/round2-rawmix-lag.json --strategies mix-bald50-modes50-w40+ep-rawmix-lag18 --seed-set confirm --reps 6 --budget 400 --families ridge" },
+  { args = "--config bench/configs/round2-rawmix-lag.json --strategies mix-bald50-modes50-w40+ep-rawmix-lag18 --seed-set confirm --reps 6 --budget 400 --families interaction" },
+  { args = "--config bench/configs/round2-rawmix-lag.json --strategies mix-bald50-modes50-w40+ep-rawmix-lag18 --seed-set confirm --reps 6 --budget 400 --families offpca" },
+  { args = "--config bench/configs/round2-rawmix-lag.json --strategies mix-bald50-modes50-w40+ep-rawmix-lag18 --seed-set confirm --reps 6 --budget 400 --families idiosyncratic" },
+  { args = "--config bench/configs/round2-rawmix-lag.json --strategies mix-bald50-modes50-w40+ep-rawmix-lag18 --seed-set confirm --reps 6 --budget 400 --families shared" },
+]
