@@ -21,16 +21,19 @@ her along one or two axes.
     restored.
   - **☆ Star** saves a voice to a Starred list. Stars are for saving and sharing only. The owner
     decided they must **never** affect scoring.
-- **Pair scheduler** (`web/pairs.mjs`, `nextPair`): a deterministic coverage scheduler, seeded per
-  session.
+- **Pair scheduler.** Since 2026-12-14 the page asks a GP preference model in a module Worker
+  for the next voice pair (`web/gp-listener.mjs`, `LISTENER_STRATEGY`; see "Adaptive search" below)
+  and maps it to two clips of the same sentence. `web/pairs.mjs` is the fallback when the worker
+  or `explorer.json` is unavailable. The fallback, `nextPair`, is a deterministic coverage
+  scheduler, seeded per session.
   - It gives priority to voices with the fewest exposures and avoids voice pairs already compared.
   - It never repeats a clip pair, and breaks ties with an FNV-style hash.
   - The "mixed" playlist alternates the two passages.
   - With the same catalog, votes and seed, a session resumes at the same pair.
-  - It does **not** use the ranking or the voice features yet. The adaptive scheduler is the main
-    next step; see Next steps.
-- **Ranking** (`web/preferences.mjs`, `rankVoices`): a regularized Bradley–Terry model, logistic,
-  with an L2 pull to 0, fitted by gradient steps in the browser.
+  - It does not use the ranking or the voice features.
+- **Ranking** (`web/preferences.mjs`): by the GP posterior mean when the worker is running
+  (`rankPosterior`); otherwise `rankVoices`, a regularized Bradley–Terry model, logistic, with an L2
+  pull to 0, fitted by gradient steps in the browser.
   - Only A/B choices count. Both, Neither and Skip are stored but ignored.
   - The page shows the Highest-ranked and Lowest-ranked lists (up to 10 each, with win–loss records).
   - **Copy link** builds `#shortlist=<top 10 ids>&starred=<ids>`. That link opens a listen-only
@@ -132,11 +135,40 @@ many simulated tastes partly use measurements the PCA misses.
 5. With no real preference, the GP models invent little false confidence: |P − 0.5| ≈ 0.05–0.07.
    The rigid models invent about 0.12.
 
+### Adaptive search (search round 2, 2026-12-14)
+Full log, tables and configs: `docs/research/search-round-2.md`; results in
+`data/bench/round2/` (git-ignored).
+- **Model.** The GP's kernel settings are chosen by EP evidence with a fixed lapse of 0.04
+  (`evidence="ep"`). An evidence check against a reference showed the old Fisher and Hessian
+  approximations picked the wrong settings 40–70% of the time.
+- **Finalist rules.** `mv-f0.3-b2` (maxvar among the top 30% by mean + 2 sd),
+  `mix-bald50-modes50-w40` (BALD warm-up, then half BALD, half modes), and `tt-b0.5-e0.15-cov`
+  (top-two Thompson with coverage exploration). The kNN-20 shortlist is slightly best.
+- **Model upgrades (round 4).** Adding the raw measurements to the PCs (`inputs="pc10+raw"`) is
+  the only upgrade that helped every rule (+0.02 composite, higher accuracy), but it finds fewer
+  liked areas with two rules. learn_mix finds the most liked areas with the mix rule. ARD, BMA,
+  additive kernels and lapse 0.1 did not help.
+- **Final comparison**, running at the time of writing: 13 strategies on the confirm seeds at
+  400 comparisons (`bench/configs/round2-final.json`). These are the 3 finalists, each with and
+  without raw inputs, learn_mix variants, refit lag 18, and random. Its winner becomes
+  `LISTENER_STRATEGY`.
+- **Browser.** `web/gp.mjs` (EP, pc10 and pc10+raw inputs; ARD, learn_mix and additive are not
+  ported) and `web/acquire.mjs` (the rules) match Python within 1e-9 to 1e-15 (parity tests in
+  `tests/`). Refits run in a second worker and apply 18 votes later (`refitLag`), so the page
+  stays responsive. A refit at 400 votes takes about 45 s in Node, more on a phone. Hidden voices
+  are masked in every rule.
+
 ### In progress / not started
-- The adaptive scheduler is **not** in the site yet. The benchmark exists to choose it.
-- The next benchmark round was proposed but not run (step 1 below).
+- Pick `LISTENER_STRATEGY` from the final comparison. If learn_mix wins, it needs a browser port
+  first: it uses a continuous optimisation step that is not ported.
 
 ## Next steps, in priority order
+Steps 1 and 2 below are done (see "Adaptive search"). Remaining:
+- set `LISTENER_STRATEGY` from the final comparison and re-check the page in a browser;
+- step 3, then the PC1 listening task, deployment (ask the owner before exposing anything), and a
+  README refresh.
+
+Original list:
 1. **Finish choosing the search strategy.**
    1. Fix the diverse shortlist: for example, take the best voice per local maximum of the
       posterior mean on a kNN graph, or use a larger spacing.
@@ -166,8 +198,10 @@ many simulated tastes partly use measurements the PCA misses.
   - `preferences.mjs`: Bradley–Terry, ranking lists, shortlist link and view.
   - `explorer.mjs`: axis menus, the neighbors panel.
   - `scatter.mjs`: the canvas chart.
-  - `gp.mjs`: browser port of the `gp` model in `bench/model.py` (discrete grid, argmax; not wired
-    into the page yet). `voices-model.mjs`: its inputs from `voices.json` and votes as comparisons.
+  - `gp.mjs`: browser port of the `gp` model in `bench/model.py` (discrete grid, argmax, EP,
+    pc10 and pc10+raw). `gp-worker.mjs`, `gp-client.mjs`: the module Worker and its client;
+    `gp-refit-worker.mjs`: grid searches for lagged refits. `gp-listener.mjs`: trial history,
+    hidden-voice mask, seeds and clip choice for the page. `standardize.mjs`: raw-input scaling. `voices-model.mjs`: its inputs from `voices.json` and votes as comparisons.
     Parity: `bench/export_parity.py` writes `tests/fixtures/gp-parity-*.json` for
     `tests/gp.test.mjs`; `scripts/check_gp_parity.mjs` runs the same check on the real pool, and
     `scripts/time_gp.mjs` times it.
@@ -176,7 +210,7 @@ many simulated tastes partly use measurements the PCA misses.
     exploration, epsilon, mix with warmup). `shortlist.mjs`: the plain, spacing-0.6, kNN-10 and
     kNN-20 shortlists from `bench/run.py`. `geometry.mjs`: voice distances and neighbours for
     both. The worker serves them as `nextPair` and `shortlist` queries (strategy given at
-    `init`). Not wired into the page yet. Parity: `bench/export_rules_parity.py` writes
+    `init`). Parity: `bench/export_rules_parity.py` writes
     `tests/fixtures/rules-parity-*.json` for `tests/acquire.test.mjs`;
     `scripts/check_rules_parity.mjs` checks the real pool, and `scripts/time_rules.mjs` times it.
 - `scripts/` (Python):
