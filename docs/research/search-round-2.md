@@ -206,8 +206,9 @@ Raw inputs help every rule here too. With the mix rule they keep its liked-areas
 round-4 coverage loss does not apply to it. A refit lag of 18 has no measurable cost: −0.003
 composite for mv and +0.004 for tt+raw, and accuracy is level within the intervals.
 
-**Decision.** The listener uses `mix-bald50-modes50-w40+ep-raw` with refit lag 18 and the kNN-20
-shortlist. It is level with the best on worst family and liked areas, and it is ported. The
+**Decision.** The listener uses `mix-bald50-modes50-w40+ep-raw` with refit lag 18. Its ranking
+panel and share link show the plain top 10 by posterior mean. For this rule at 400 the plain list
+scores the same as kNN-20 (composite 0.877 vs 0.875). It is level with the best on worst family and liked areas, and it is ported. The
 small gain from learn_mix needs its continuous refit stage ported first; that is the next
 browser step.
 
