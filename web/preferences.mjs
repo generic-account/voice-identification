@@ -151,15 +151,14 @@ export function renderPreferences(clips, features, session, playClip, scores) {
       const item = el("li");
       const record = el("span", `${row.wins}–${row.losses}`, "record");
       record.title = `${row.wins} ${row.wins === 1 ? "win" : "wins"}, ${row.losses} ${row.losses === 1 ? "loss" : "losses"}`;
-      const name = el("strong", voiceName(row.voice));
       // Stars only mark voices here; they never change the ranking.
+      const mark = el("span", starred.has(row.voice) ? "★" : "", "star-mark");
       if (starred.has(row.voice)) {
-        const mark = el("span", " ★", "star-mark");
         mark.title = "Starred";
         mark.setAttribute("aria-label", "starred");
-        name.append(mark);
       }
-      item.append(el("span", String(row.rank), "rank-number"), name, record, replay(row.voice));
+      item.append(el("span", String(row.rank), "rank-number"), el("strong", voiceName(row.voice)),
+        mark, record, replay(row.voice));
       return item;
     }));
   }

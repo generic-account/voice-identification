@@ -90,7 +90,8 @@ progress::-moz-progress-bar { background: var(--accent); }
 }
 .ranked button { padding: .1rem .6rem; }
 .record { color: var(--muted); font-variant-numeric: tabular-nums; }
-.star-mark { font-weight: normal; }
+#ranking-high li, #ranking-low li { grid-template-columns: 1.5rem minmax(0, 1fr) 1.25rem auto auto; }
+.star-mark { color: #fff; text-align: center; }
 
 .ranked li:first-child { border-top: 1px solid var(--rule); }
 .rank-number, .record { font-variant-numeric: tabular-nums; }
@@ -131,7 +132,7 @@ small { display: block; font-size: .85rem; }
   background: none; border: 0; padding: 0; color: var(--muted); font: inherit; cursor: pointer;
 }
 .star:hover { color: var(--text); }
-.star[aria-pressed="true"] { color: #f5c542; }
+.star[aria-pressed="true"] { color: #fff; }
 .voice-head { display: flex; justify-content: space-between; align-items: start; gap: 1rem; }
 .voice-controls { display: flex; gap: .4rem; flex: none; }
 #voice-detail h3 { font-size: 1.1rem; margin: 1rem 0 .5rem; }
