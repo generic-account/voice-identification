@@ -260,3 +260,33 @@ default refit lag of 18, so it runs as the lag-18 entry above. Restores take abo
 the raw grid rule (8.8 s at 205 votes, 86 s at 405 in Node, including the pending refit, which the
 page runs in the background). Each learned-mix search warm-starts from the previous one, so a
 restore replays them all, but each is cheaper than a grid search.
+
+## Round 3 setup: multi-scale Matern (2026-12-14, Python only, not launched)
+
+`Model(..., scales="multi")` splits the Matern part into a component at the selected length L and
+one at L / `scale_ratio` (`"multi3"` adds L / ratio²). `hyper["fine"]` is the fraction of the Matern
+part at the short length. The grid profiles it jointly with L over (0.05, 0.2, 0.4), and learn_mix
+frees it as one more share logit with the usual prior. `scales="single"` (default) is bit-identical
+to the previous model: 4 option sets × 105 votes on the real pool, and the pilot regression.
+
+Local check (tune reps 90–93, outside the round-3 range; budget 100; 160 listeners; reference the
+page model). These are paired differences with 95% bootstrap intervals:
+
+| Variant | Accuracy (Spearman) | Shortlist regret | Liked areas (kNN-20) | Fine fraction, median |
+|---|---|---|---|---|
+| ratio 3, both blocks | +0.005 [−0.008, +0.019] | +0.006 | −0.099 [−0.224, +0.019] | 0.05 |
+| ratio 3, raw block only | +0.004 [−0.012, +0.020] | −0.007 | −0.087 [−0.234, +0.058] | 0.05 |
+| ratio 6, both blocks | +0.009 [−0.007, +0.025] | +0.002 | −0.038 [−0.141, +0.067] | 0.05 |
+
+On multi and idiosyncratic alone (32 listeners), liked areas fall by 0.14–0.19, and the intervals
+exclude zero. This is the risk to check at 200. A refit costs 30–45% more:
+
+| T | Single scale | Multi, ratio 3 | Multi3, ratio 3 |
+|---|---|---|---|
+| 100 | 0.87 s | 1.1–1.2 s | 1.3–1.7 s |
+| 200 | 3.0 s | 4.1–4.6 s | 4.7–5.4 s |
+| 400 | 16.0 s | 19.5–21.4 s | 22.6–23.5 s |
+
+Sessions at 200 take 18 s (page model) and 22–23 s (multi). Config:
+`bench/configs/round3-multiscale-tune.{json,toml}` holds the page model plus ratio 3, ratio 6 and
+ratio 3 on the raw block only. It covers tune reps 40–71 (multi 40–167) in 6 tasks of about an hour each.

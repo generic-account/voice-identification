@@ -34,11 +34,34 @@ bench/tests/test_model.py). Each option is independent:
 - inputs=         "pc10" (default), "raw", "pc10+raw", "rawpca<k>" (gp only).
                   "pc10+raw" uses equal block weights unless learn_mix is on.
 - additive=True   adds a first-order additive Matern component (gp only).
+- scales=        "single" (default), "multi" or "multi3" (gp only, not with ARD). Multi
+                  splits the Matern part into components at the selected length L and at
+                  L / scale_ratio (multi3 adds L / scale_ratio^2). hyper["fine"] (and
+                  "fine2") is the fraction of the Matern part at each shorter length. The
+                  grid profiles it over FINE_SHARES; learn_mix frees it as one more share
+                  logit with the same prior as the others. See "Multi-scale" below.
 - refit_lag=0    apply each refit winner at its refit count plus this many comparisons
                   (fixed lapse, argmax, and no ARD). See Model.add.
 
 Tuning knobs (keyword only): bma_max, bma_min, ard_prior_sd, mix_prior_sd,
-scale_prior_sd, fit_iterations, lapses.
+scale_prior_sd, fit_iterations, lapses, scale_ratio (default 3), fine_inputs.
+
+Multi-scale. One smooth Matern averages a sharp or local like away. With scales="multi"
+the evidence decides how much prior variance sits at a shorter length, so the model
+can keep fine detail where the votes show it and stays smooth where they do not; no
+taste shape is assumed. fine_inputs="all" (default) gives the short components the same
+PC/raw block weights as the long one; fine_inputs="raw" puts them on the non-PC block
+only, at full weight, independent of the split. At L = 0.35 x the median distance a
+third of L is below the nearest-neighbour distance of this pool, so the short
+component then acts much like the nugget; the data can still weigh it. In the raw block
+(78 axes) the nearest neighbour sits at 0.55 x the median distance, against 0.38 in the
+PCs, so short lengths there are nearly per-voice terms; the PC block keeps real
+neighbourhoods. A 160-listener local run at 100 comparisons could not separate "all" and
+"raw" on accuracy; "all" did better on the multi family, so it is the default.
+
+With multi-scale on, the grid stage profiles length jointly with the first fine fraction
+(9 evaluations instead of 3), since a short length alone otherwise wins before a
+long-plus-short kernel is tried. Further fine fractions get their own grid axis.
 
 How a refit works when any option is on (`Model._refit_options`):
 
@@ -93,6 +116,9 @@ NUGGETS = (0.1, 0.35)
 ADDITIVE_SHARES = (0.15, 0.35)
 ADDITIVE_LENGTHS = (0.5, 1.0, 2.0)   # times each axis SD
 SPLITS = (0.25, 0.5, 0.75)           # share of the acoustic components on the PCs
+FINE_SHARES = (0.05, 0.2, 0.4)       # fraction of the Matern part at each shorter length
+SCALE_KINDS = {"single": 0, "multi": 1, "multi3": 2}   # number of shorter components
+FINE_NAMES = ("fine", "fine2")
 INPUT_KINDS = re.compile(r"^(pc10|raw|pc10\+raw|rawpca[1-9][0-9]*)$")
 SHARE_BOUND = 4.0    # continuous stage: logits within +-4 of the grid optimum
 LENGTH_BOUND = 3.0   # log lengths within +-3 (a factor of 20)
@@ -732,7 +758,8 @@ class Model:
     def __init__(self, kernels, family, *, ard=False, learn_mix=False, lapse=_DEFAULT_LAPSE,
                  average="argmax", inputs="pc10", additive=False, bma_max=4, bma_min=0.01,
                  ard_prior_sd=1.0, mix_prior_sd=1.0, scale_prior_sd=1.0, fit_iterations=12,
-                 lapses=LAPSES, evidence=None, refit_lag=0):
+                 lapses=LAPSES, evidence=None, refit_lag=0, scales="single", scale_ratio=3.0,
+                 fine_inputs="all"):
         self.kernels, self.family = kernels, family
         self.first, self.second, self.y = [], [], []
         default_lapse = lapse is _DEFAULT_LAPSE
@@ -753,6 +780,19 @@ class Model:
             raise ValueError("refit_lag must be a nonnegative integer")
         if refit_lag and (average != "argmax" or ard or lapse == "fit"):
             raise ValueError("refit_lag requires argmax with a fixed lapse")
+        if scales not in SCALE_KINDS:
+            raise ValueError(f"scales must be one of {', '.join(SCALE_KINDS)}, not {scales!r}")
+        if fine_inputs not in ("all", "raw"):
+            raise ValueError(f"fine_inputs must be 'all' or 'raw', not {fine_inputs!r}")
+        if (isinstance(scale_ratio, (bool, np.bool_)) or not isinstance(scale_ratio, Real)
+                or not np.isfinite(scale_ratio) or scale_ratio <= 1):
+            raise ValueError("scale_ratio must be a finite number above 1")
+        if scales != "single":
+            if family != "gp" or ard:
+                raise ValueError("multi-scale kernels apply to the gp family without ARD")
+            if fine_inputs == "raw" and inputs == "pc10":
+                raise ValueError("fine_inputs='raw' needs inputs with a non-PC block")
+        self.fine_names = FINE_NAMES[:SCALE_KINDS[scales]]
         self.refit_lag = int(refit_lag)
         self.refit_applications = []
         self._pending_refits = []
@@ -760,7 +800,8 @@ class Model:
                             inputs=inputs, additive=bool(additive), bma_max=int(bma_max),
                             bma_min=float(bma_min), ard_prior_sd=float(ard_prior_sd),
                             mix_prior_sd=float(mix_prior_sd), scale_prior_sd=float(scale_prior_sd),
-                            fit_iterations=int(fit_iterations), lapses=tuple(lapses), refit_lag=self.refit_lag)
+                            fit_iterations=int(fit_iterations), lapses=tuple(lapses), refit_lag=self.refit_lag,
+                            scales=scales, scale_ratio=float(scale_ratio), fine_inputs=fine_inputs)
         if not all(np.isfinite(sd) and sd > 0 for sd in (ard_prior_sd, mix_prior_sd, scale_prior_sd)):
             raise ValueError("prior standard deviations must be finite and positive")
         if self.options["fit_iterations"] < 1 or self.options["bma_max"] < 1 or not 0 <= bma_min < 1:
@@ -769,7 +810,8 @@ class Model:
             raise ValueError("lapses must supply at least one valid lapse")
         self.options["lapses"] = tuple(dict.fromkeys(self.options["lapses"]))
         self.legacy = (not ard and not learn_mix and not additive and inputs == "pc10"
-                       and average == "argmax" and default_lapse and evidence is None)
+                       and average == "argmax" and default_lapse and evidence is None
+                       and not self.fine_names)
         self.evidence = evidence or ("fisher" if self.legacy else "hessian")
         self.options["evidence"] = self.evidence
         self.evidence_fallbacks = 0
@@ -910,6 +952,8 @@ class Model:
                 extras.update(additive=ADDITIVE_SHARES[0], additive_length=1.0)
             if self._two_blocks():
                 extras["split"] = 0.5
+            for name in self.fine_names:
+                extras[name] = FINE_SHARES[1]
         return extras
 
     def _extra_axes(self):
@@ -919,6 +963,8 @@ class Model:
                          for a in ADDITIVE_SHARES for l in ADDITIVE_LENGTHS])
         if self._two_blocks() and self.options["learn_mix"]:
             axes.append([{"split": r} for r in SPLITS])
+        for name in self.fine_names:
+            axes.append([{name: share} for share in FINE_SHARES])
         if self.options["lapse"] == "fit":
             axes.append([{"lapse": float(v)} for v in self.options["lapses"]])
         return axes
@@ -952,7 +998,20 @@ class Model:
         w_nugget, w_linear = hyper["nugget"], hyper["linear"]
         w_additive = hyper.get("additive", 0.0)
         w_matern = 1 - w_nugget - w_linear - w_additive
+        fines, fine_blocks, w_fines = [], [], []
+        if self.fine_names:
+            shares = self._shares(hyper)
+            w_matern = shares["matern"]
+            w_fines = [shares[name] for name in self.fine_names]
+            fine_weights, fine_space = self._fine_blocks(block_weights)
+            for power in range(1, len(self.fine_names) + 1):
+                multiple = hyper["length"] / self.options["scale_ratio"] ** power
+                ks = [take(block.iso(multiple)) for block in fine_space]
+                fine_blocks.append(ks)
+                fines.append(sum(w * k for w, k in zip(fine_weights, ks)))
         unit = w_matern * matern + w_linear * linear
+        for w, k in zip(w_fines, fines):
+            unit = unit + w * k
         additive, additives = None, []
         if self.options["additive"]:
             additives = [take(block.additive(hyper["additive_length"])) for block in blocks]
@@ -963,7 +1022,26 @@ class Model:
             return unit
         return unit, dict(matern=matern, linear=linear, additive=additive, materns=materns,
                           linears=linears, additives=additives, slopes=slopes,
-                          block_weights=block_weights, w_matern=w_matern, w_linear=w_linear)
+                          block_weights=block_weights, w_matern=w_matern, w_linear=w_linear,
+                          fines=fines, fine_blocks=fine_blocks, w_fines=w_fines)
+
+    def _fine_blocks(self, block_weights):
+        """Block weights and blocks of the short-length components."""
+        blocks = self.space.blocks
+        if self.options["fine_inputs"] == "raw" and len(blocks) == 2:
+            return [1.0], [blocks[1]]
+        return block_weights, blocks
+
+    def _shares(self, hyper):
+        """Absolute prior-variance shares. Fine fractions split the Matern part."""
+        additive = hyper.get("additive", 0.0)
+        matern = 1 - hyper["linear"] - hyper["nugget"] - additive
+        shares = dict(linear=hyper["linear"], nugget=hyper["nugget"], additive=additive)
+        fractions = [hyper[name] for name in self.fine_names]
+        shares["matern"] = matern * (1 - sum(fractions))
+        for name, fraction in zip(self.fine_names, fractions):
+            shares[name] = matern * fraction
+        return shares
 
     def _full(self, hyper):
         return hyper["scale"] ** 2 * self._unit(hyper)
@@ -1075,10 +1153,16 @@ class Model:
         if self.continuous:
             # Warm-start the isotropic profile from the last refit and vary one axis at a time.
             choice = {**self._isotropic, **start}
-            choice = best_on_axis(choice, [{"length": length} for length in self.kernels.lengths])
+            lengths = [{"length": length} for length in self.kernels.lengths]
+            if self.fine_names:
+                # Profile the long length jointly with the first fine fraction, so a
+                # long-plus-short kernel can win over one short length.
+                lengths = [{**length, "fine": fine} for length in lengths for fine in FINE_SHARES]
+            choice = best_on_axis(choice, lengths)
             choice = best_on_axis(choice, [{"nugget": nugget} for nugget in NUGGETS])
             for changes in self._extra_axes():
-                choice = best_on_axis(choice, changes)
+                if "fine" not in changes[0]:
+                    choice = best_on_axis(choice, changes)
             lapses = self.options["lapses"] if self.options["lapse"] == "fit" else (choice["lapse"],)
             choice = best_on_axis(choice, [dict(scale=s, lapse=float(lapse))
                                           for s, lapse in product(SCALES, lapses)])
@@ -1168,6 +1252,7 @@ class Model:
         names = ["matern", "linear", "nugget"]
         if self.options["additive"]:
             names.append("additive")
+        names.extend(self.fine_names)
         return names
 
     def _to_theta(self, hyper):
@@ -1175,9 +1260,7 @@ class Model:
         if self.options["ard"]:
             theta.extend(np.log(hyper.get("lengths") or [hyper["length"]] * self.space.d))
         if self.options["learn_mix"]:
-            additive = hyper.get("additive", 0.0)
-            shares = dict(linear=hyper["linear"], nugget=hyper["nugget"], additive=additive,
-                          matern=1 - hyper["linear"] - hyper["nugget"] - additive)
+            shares = self._shares(hyper)
             theta.extend(np.log([shares[name] for name in self._share_names()]))
             if self._two_blocks():
                 theta.append(np.log(hyper["split"] / (1 - hyper["split"])))
@@ -1197,8 +1280,14 @@ class Model:
             shares = _softmax(theta[at:at + len(names)])
             at += len(names)
             for name, share in zip(names, shares):
-                if name != "matern":
+                if name != "matern" and name not in self.fine_names:
                     hyper[name] = float(share)
+            if self.fine_names:
+                # Fine shares are stored as fractions of the whole Matern part.
+                by_name = dict(zip(names, shares))
+                total = by_name["matern"] + sum(by_name[name] for name in self.fine_names)
+                for name in self.fine_names:
+                    hyper[name] = float(by_name[name] / total)
             if self._two_blocks():
                 hyper["split"] = float(1 / (1 + np.exp(-theta[at])))
         return hyper
@@ -1274,10 +1363,16 @@ class Model:
                 rows = Hb.sum(axis=1)
                 gradient.extend(2 * (rows @ (z * z) - (z * (Hb @ z)).sum(axis=0)))
         if self.options["learn_mix"]:
-            pieces = dict(matern=parts["matern"], linear=parts["linear"], additive=parts["additive"])
+            pieces = dict(matern=parts["matern"], linear=parts["linear"], additive=parts["additive"],
+                          **dict(zip(self.fine_names, parts["fines"])))
+            if self.fine_names:
+                shares = self._shares(hyper)
             for name in self._share_names():
-                share = (1 - hyper["linear"] - hyper["nugget"] - hyper.get("additive", 0.0)
-                         if name == "matern" else hyper[name])
+                if self.fine_names:
+                    share = shares[name]
+                else:
+                    share = (1 - hyper["linear"] - hyper["nugget"] - hyper.get("additive", 0.0)
+                             if name == "matern" else hyper[name])
                 on_piece = np.trace(G) if name == "nugget" else np.vdot(G, pieces[name])
                 gradient.append(scale2 * share * (on_piece - on_unit))
             if self._two_blocks():
@@ -1286,6 +1381,9 @@ class Model:
                         + parts["w_linear"] * (parts["linears"][0] - parts["linears"][1]))
                 if self.options["additive"]:
                     diff += hyper["additive"] * (parts["additives"][0] - parts["additives"][1])
+                if self.options["fine_inputs"] == "all":
+                    for w, ks in zip(parts["w_fines"], parts["fine_blocks"]):
+                        diff += w * (ks[0] - ks[1])
                 gradient.append(scale2 * rho * (1 - rho) * np.vdot(G, diff))
         return evidence, np.array(gradient)
 
@@ -1309,6 +1407,6 @@ class Model:
                 x0, start = warm, trial
         x, _ = _lbfgs_box(objective, x0, lower, upper, self.options["fit_iterations"], start)
         hyper = self._from_theta(x, base)
-        self._previous = {k: hyper[k] for k in ("scale", "lengths", "linear", "nugget", "additive", "split")
-                          if k in hyper}
+        self._previous = {k: hyper[k] for k in ("scale", "lengths", "linear", "nugget", "additive", "split",
+                                                *FINE_NAMES) if k in hyper}
         return x, center, sd, lower, upper

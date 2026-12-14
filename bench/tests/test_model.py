@@ -400,3 +400,144 @@ class PreferenceModelTests(unittest.TestCase):
                         for offset in step * np.eye(len(theta))
                     ]
                     np.testing.assert_allclose(gradient, finite_difference, atol=1e-6, rtol=1e-4)
+
+    def test_single_scale_matches_the_model_before_multiscale(self):
+        # Recorded from the model before the scales option (commit fd75092) on this pool.
+        # The same code on the real pool matched it bit for bit over 105 votes.
+        expected = [
+            (dict(evidence="ep", lapse=0.04, inputs="pc10+raw", learn_mix=True),
+             {"scale": 4.0, "length": 0.35, "nugget": 0.35, "lapse": 0.04, "linear": 0.2, "split": 0.25},
+             -29.29220290651284,
+             [0.9936706600399381, -1.2408231916252659, -0.594869333690087, 1.3510575914655636,
+              0.6508942767958283, -0.05451600543024941]),
+            (dict(evidence="hessian", lapse=0.04, inputs="pc10+raw", learn_mix=True, additive=True),
+             {"scale": 0.8510164153321068, "length": 0.35, "nugget": 0.34904438684899114, "lapse": 0.04,
+              "linear": 0.21610382482058585, "additive": 0.14060903286833032, "additive_length": 0.5,
+              "split": 0.23016269698311428},
+             -30.170538181774674,
+             [0.3596186065629989, -0.2553339837014675, -0.1118918481342776, 0.59385617249233,
+              0.08608550134389661, -0.01998972298487577]),
+        ]
+        votes = comparisons(self.pcs, 46)
+        for options, hyper, evidence, mean in expected:
+            for explicit in ({}, {"scales": "single", "scale_ratio": 5.0, "fine_inputs": "raw"}):
+                with self.subTest(**options, **explicit):
+                    model = Model(self.kernels, "gp", **options, **explicit)
+                    for vote in votes:
+                        model.add(*vote)
+                    self.assertEqual(model.hyper.keys(), hyper.keys())
+                    for name, value in hyper.items():
+                        self.assertAlmostEqual(model.hyper[name], value, delta=1e-12 * max(1, abs(value)))
+                    self.assertAlmostEqual(model.posterior.evidence, evidence, delta=1e-10)
+                    np.testing.assert_allclose(model.posterior.mean[:6], mean, rtol=1e-10, atol=1e-12)
+
+    def test_multiscale_options_are_validated(self):
+        for options, message in [
+            (dict(scales="two"), "scales must be"),
+            (dict(scales="multi", ard=True), "without ARD"),
+            (dict(scales="multi", fine_inputs="raw"), "non-PC block"),
+            (dict(scales="multi", fine_inputs="pcs"), "fine_inputs"),
+            (dict(scales="multi", scale_ratio=1.0), "scale_ratio"),
+            (dict(scales="multi", scale_ratio=True), "scale_ratio"),
+            (dict(scales="multi", scale_ratio=np.inf), "scale_ratio"),
+        ]:
+            with self.subTest(**options), self.assertRaisesRegex(ValueError, message):
+                Model(self.kernels, "gp", **options)
+        with self.assertRaisesRegex(ValueError, "gp family"):
+            Model(self.kernels, "ideal", scales="multi")
+
+    def test_multiscale_unit_kernel_splits_the_matern_part(self):
+        model = Model(self.kernels, "gp", inputs="pc10+raw", scales="multi3", scale_ratio=2.0)
+        pc, raw = model.space.blocks
+        hyper = dict(model.hyper, length=1.4, nugget=0.1, linear=0.2, split=0.3, fine=0.25, fine2=0.15)
+        unit = model._unit(hyper)
+
+        def iso(multiple):
+            return 0.3 * pc.iso(multiple) + 0.7 * raw.iso(multiple)
+
+        linear = 0.3 * pc.linear + 0.7 * raw.linear
+        expected = 0.7 * (0.6 * iso(1.4) + 0.25 * iso(0.7) + 0.15 * iso(0.35)) + 0.2 * linear + 0.1 * np.eye(64)
+        np.testing.assert_allclose(unit, expected, atol=1e-14)
+        raw_only = Model(self.kernels, "gp", inputs="pc10+raw", scales="multi", fine_inputs="raw")
+        hyper = dict(raw_only.hyper, length=0.7, nugget=0.1, linear=0.2, split=0.3, fine=0.4)
+        expected = (0.7 * (0.6 * (0.3 * pc.iso(0.7) + 0.7 * raw.iso(0.7)) + 0.4 * raw.iso(0.7 / 3))
+                    + 0.2 * linear + 0.1 * np.eye(64))
+        np.testing.assert_allclose(raw_only._unit(hyper), expected, atol=1e-14)
+
+    def test_multiscale_models_fit_and_predict(self):
+        for setting in (dict(scales="multi"), dict(scales="multi", learn_mix=True, average="bma"),
+                        dict(scales="multi3", learn_mix=True, inputs="pc10+raw", fine_inputs="raw",
+                             evidence="ep", lapse=0.04, refit_lag=3)):
+            with self.subTest(**setting):
+                model = Model(self.kernels, "gp", **setting)
+                for comparison in comparisons(self.pcs, 31):
+                    model.add(*comparison)
+                self.assert_valid_posterior(model)
+                for name in model.fine_names:
+                    self.assertTrue(0 < model.hyper[name] < 1)
+                if not setting.get("learn_mix"):
+                    from bench.model import FINE_SHARES
+                    self.assertIn(model.hyper["fine"], FINE_SHARES)
+
+    def test_fine_share_follows_detail_in_the_votes(self):
+        # Tastes drawn from a long Matern, alone or plus a component at 1/6 of its length,
+        # on 80 voices spread over two axes. Votes at high signal to noise.
+        def fitted_fine(kind, seed):
+            rng = np.random.default_rng(seed)
+            pcs = rng.normal(size=(80, 10)) * np.r_[1.0, 1.0, np.full(8, 0.05)]
+            kernels = Kernels(pcs)
+            block = kernels.block("pc10")
+            draw = lambda length: np.linalg.cholesky(  # noqa: E731
+                matern52(block.distance, length * block.median_distance) + 1e-8 * np.eye(80)) @ rng.normal(size=80)
+            u = draw(1.4)
+            if kind == "detail":
+                u = 0.8 * u + 0.6 * draw(1.4 / 6)
+            u = 3 * (u - u.mean()) / u.std()
+            first = rng.integers(80, size=300)
+            second = (first + rng.integers(1, 80, size=300)) % 80
+            chose = u[first] - u[second] + rng.normal(size=300) > 0
+            model = Model(kernels, "gp", evidence="hessian", lapse=0.04, learn_mix=True,
+                          scales="multi", scale_ratio=6.0)
+            model.first, model.second, model.y = list(first), list(second), list(np.where(chose, 1.0, -1.0))
+            model.refit(*model.arrays())
+            return model.hyper["fine"]
+
+        # Starts at FINE_SHARES[1] = 0.2 in the grid stage, so both directions are learned.
+        smooth = [fitted_fine("smooth", seed) for seed in range(5)]
+        detail = [fitted_fine("detail", seed) for seed in range(5)]
+        self.assertLess(max(smooth), 0.05)
+        self.assertGreater(np.mean(detail), 4 * np.mean(smooth))
+        # Detail is not always identifiable from 300 votes; most draws show it.
+        self.assertGreaterEqual(sum(fine > 2 * max(smooth) for fine in detail), 3)
+
+    def test_multiscale_evidence_gradient(self):
+        f, s, choices = map(np.asarray, zip(*comparisons(self.pcs, 16)))
+        data = _Data(f, s, np.where(choices, 1.0, -1.0))
+        rng = np.random.default_rng(31)
+        settings = [
+            dict(scales="multi", fine_inputs="all", additive=True),
+            dict(scales="multi", fine_inputs="raw"),
+            dict(scales="multi3", fine_inputs="all", scale_ratio=2.0),
+            dict(scales="multi3", fine_inputs="raw", additive=True),
+        ]
+        for setting, evidence in product(settings, ("hessian", "fisher")):
+            model = Model(self.kernels, "gp", inputs="pc10+raw", learn_mix=True, evidence=evidence,
+                          **setting)
+            self.assertEqual(len(model._to_theta(model.hyper)), 5 + len(model.fine_names)
+                             + setting.get("additive", False))
+            for lapse in (0, 0.04):
+                with self.subTest(lapse=lapse, evidence=evidence, **setting):
+                    # The longest grid length keeps the short components well away from a nugget.
+                    base = {**model.hyper, "lapse": lapse, "length": 1.4}
+                    theta = model._to_theta(base)
+                    np.testing.assert_allclose(model._to_theta(model._from_theta(theta, base)), theta,
+                                               atol=1e-12)
+                    theta += rng.normal(0, 0.1, len(theta))
+                    _, gradient = model._evidence_gradient(theta, data, base, {})
+                    step = 1e-4
+                    finite_difference = [
+                        (model._evidence_gradient(theta + offset, data, base, {})[0]
+                         - model._evidence_gradient(theta - offset, data, base, {})[0]) / (2 * step)
+                        for offset in step * np.eye(len(theta))
+                    ]
+                    np.testing.assert_allclose(gradient, finite_difference, atol=1e-6, rtol=1e-4)

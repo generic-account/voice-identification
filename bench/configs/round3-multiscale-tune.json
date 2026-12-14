@@ -1,0 +1,87 @@
+[
+ {
+  "name": "mix-bald50-modes50-w40+ep-rawmix-lag18",
+  "model": "gp",
+  "rule": "mix",
+  "epsilon": 0.15,
+  "rule_options": {
+   "warmup": 40,
+   "mix": {
+    "bald": 0.5,
+    "modes": 0.5
+   }
+  },
+  "model_options": {
+   "evidence": "ep",
+   "inputs": "pc10+raw",
+   "learn_mix": true,
+   "refit_lag": 18
+  }
+ },
+ {
+  "name": "mix-bald50-modes50-w40+ep-rawmix-lag18-ms3",
+  "model": "gp",
+  "rule": "mix",
+  "epsilon": 0.15,
+  "rule_options": {
+   "warmup": 40,
+   "mix": {
+    "bald": 0.5,
+    "modes": 0.5
+   }
+  },
+  "model_options": {
+   "evidence": "ep",
+   "inputs": "pc10+raw",
+   "learn_mix": true,
+   "refit_lag": 18,
+   "scales": "multi",
+   "scale_ratio": 3.0,
+   "fine_inputs": "all"
+  }
+ },
+ {
+  "name": "mix-bald50-modes50-w40+ep-rawmix-lag18-ms6",
+  "model": "gp",
+  "rule": "mix",
+  "epsilon": 0.15,
+  "rule_options": {
+   "warmup": 40,
+   "mix": {
+    "bald": 0.5,
+    "modes": 0.5
+   }
+  },
+  "model_options": {
+   "evidence": "ep",
+   "inputs": "pc10+raw",
+   "learn_mix": true,
+   "refit_lag": 18,
+   "scales": "multi",
+   "scale_ratio": 6.0,
+   "fine_inputs": "all"
+  }
+ },
+ {
+  "name": "mix-bald50-modes50-w40+ep-rawmix-lag18-ms3raw",
+  "model": "gp",
+  "rule": "mix",
+  "epsilon": 0.15,
+  "rule_options": {
+   "warmup": 40,
+   "mix": {
+    "bald": 0.5,
+    "modes": 0.5
+   }
+  },
+  "model_options": {
+   "evidence": "ep",
+   "inputs": "pc10+raw",
+   "learn_mix": true,
+   "refit_lag": 18,
+   "scales": "multi",
+   "scale_ratio": 3.0,
+   "fine_inputs": "raw"
+  }
+ }
+]

@@ -164,6 +164,10 @@ Full log, tables and configs: `docs/research/search-round-2.md`; results in
 ### In progress / not started
 - Done 2026-12-14: learn_mix is ported, and the page uses `mix-bald50-modes50-w40+ep-rawmix` with refit
   lag 18. Against mix+raw it has accuracy +0.020 [+0.008, +0.032], and liked areas are level.
+- Set up, not launched: a multi-scale Matern option (`scales="multi"`, Python only) and its tuning
+  round, `bench/configs/round3-multiscale-tune.{json,toml}`. See "Round 3 setup" in
+  `docs/research/search-round-2.md`. At budget 100 it lost liked areas on multi and idiosyncratic
+  tastes; check that first.
 
 ## Next steps, in priority order
 Steps 1 and 2 below are done (see "Adaptive search"). Remaining:
