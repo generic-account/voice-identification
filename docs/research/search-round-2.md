@@ -340,3 +340,23 @@ reference, `random`, is not in this grid, so the default gives no paired differe
 **Reps in the round-3 grids.** `round3-topk-tune` uses tune reps 41–47 (multi 41–54).
 `round3-multiscale-tune` uses 40–71 (multi 40–89, 94–171). Their shared listeners (41–47, multi
 41–54) pair across the two grids through the page model, which both run.
+
+### Held-out wild tastes: partial check, then algorithm work paused (2026-12-14)
+Only the first of the holdout-check runs finished (task t0000-t0001: wild-gp and wild-net, holdout
+reps 0-1, all 4 SNR, budget 400; 16 listeners per family and strategy). Rows are in
+`data/bench/round3/holdout-partial.jsonl`. The page rule against random, at 200 / 400 comparisons:
+
+| Family | Rank corr. page / random | Shortlist regret page / random | Liked areas page / random (true top 10) |
+|---|---|---|---|
+| wild-gp | 0.45 / 0.38, 0.54 / 0.46 | 0.140 / 0.266, 0.109 / 0.260 | 0.57 / 0.28, 0.72 / 0.29 (0.92-0.98) |
+| wild-net | 0.63 / 0.56, 0.72 / 0.61 | 0.087 / 0.158, 0.058 / 0.168 | 0.52 / 0.33, 0.62 / 0.34 (0.81-0.92) |
+
+On tastes it was never tuned on, the page rule keeps a clear lead over random, about halving
+regret and roughly doubling liked areas found, as on the designed families. Small sample; wild-tree
+and wild-mix were not run.
+
+The owner then paused algorithm work to free the Colab queue: the rest of the holdout check and
+the round-3 top-k and multi-scale tune grids were cancelled before running. Their code and grids
+stay in the repo (`bench/configs/holdout-check.toml`, `round3-topk-tune.*`,
+`round3-multiscale-tune.*`). Next focus: richer voice features (speaker embeddings), see
+`docs/research/embeddings.md` when written.
