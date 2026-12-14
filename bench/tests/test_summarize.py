@@ -93,6 +93,7 @@ class SummaryTest(unittest.TestCase):
                     wild.append({**row(strategy, 0, accuracy if strategy == "candidate" else 0.5,
                                        family=family, seed_set="holdout", trial=trial),
                                  "ceiling_raw": 0.875, "mode_coverage": 0.625,
+                                 "mode_coverage_oracle": 0.75 if family == "wild-gp" else 1.0,
                                  "shortlists": {"plain": {"mode_coverage": 0.625, "shortlist_regret": 0.125}}})
         report, display = summarize(standard + wild)
         card = report["holdout"]
@@ -104,6 +105,7 @@ class SummaryTest(unittest.TestCase):
         self.assertEqual(scores["worst_family"], "wild-gp")
         self.assertEqual(scores["per_family"], {"wild-gp": 0.25, "wild-net": 0.75})
         self.assertEqual(scores["shortlists"]["plain"]["mode_coverage"], 0.625)
+        self.assertEqual(scores["mode_coverage_oracle"], 0.875)
         self.assertIsNone(scores["shortlists"]["plain"]["composite"])
         self.assertEqual(checkpoint["paired_differences"]["candidate"]["accuracy"]["n"], 2)
         self.assertEqual(summarize(wild)[0]["holdout"]["tuning_composite"], {})
@@ -113,9 +115,11 @@ class SummaryTest(unittest.TestCase):
             print_report(report, display)
         standard_md, wild_md = output.getvalue().split("## Held-out wild tastes")
         self.assertNotIn("wild-gp", standard_md)
+        self.assertNotIn("Liked areas found by the true top 10", standard_md)
         self.assertIn("| wild-gp | 0.500 | 0.500 | 0.500 | 0.875 |", wild_md)
         self.assertIn("| candidate | 0.500 | wild-gp | 0.250 |", wild_md)
-        self.assertIn("| candidate | plain | 0.625 | 0.125 |", wild_md)
+        self.assertIn("Liked areas found by the true top 10", wild_md)
+        self.assertIn("| candidate | plain | 0.625 | 0.875 | 0.125 |", wild_md)
         self.assertNotIn("Composite", wild_md)
 
     def test_paired_intervals_are_deterministic_when_rows_are_shuffled(self):

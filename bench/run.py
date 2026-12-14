@@ -25,7 +25,8 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")  # one thread per worker proc
 
 import numpy as np
 
-from .listeners import ALL_FAMILIES, FAMILIES, HELDOUT_FAMILIES, SIGNAL_TO_NOISE, make_listener
+from .listeners import (ALL_FAMILIES, FAMILIES, HELDOUT_FAMILIES, SIGNAL_TO_NOISE,
+                        make_listener, without_loudness)
 from .model import Kernels, Model, matern52
 from .results import SEED_SETS, read_rows, resume_key
 from .strategies import STRATEGIES, Selector, load_strategies
@@ -66,15 +67,27 @@ def setup():
     pool = load_pool()
     kernels = Kernels(pool)
     distance, neighbors = shortlist_geometry(pool.pcs)
+    _state.update(pool=pool, kernels=kernels, distance=distance, neighbors=neighbors,
+                  spacing=0.4 * kernels.median_distance,
+                  raw_kernels=all_input_kernels(pool.pcs, pool.raw, kernels.lengths),
+                  wild_raw_kernels=None)
 
-    x = standardize(np.column_stack([pool.pcs, pool.raw]))
+
+def all_input_kernels(pcs, raw, lengths):
+    x = standardize(np.column_stack([pcs, raw]))
     raw_distance = pc_distance(x)
     median = np.median(raw_distance[np.triu_indices(len(x), 1)])
     linear = x @ x.T / np.trace(x.T @ x) * len(x)
-    raw_kernels = [0.8 * matern52(raw_distance, length * median) + 0.2 * linear
-                   for length in kernels.lengths]
-    _state.update(pool=pool, kernels=kernels, distance=distance, neighbors=neighbors,
-                  spacing=0.4 * kernels.median_distance, raw_kernels=raw_kernels)
+    return [0.8 * matern52(raw_distance, length * median) + 0.2 * linear for length in lengths]
+
+
+def ceiling_kernels(family):
+    if family not in HELDOUT_FAMILIES:
+        return _state["raw_kernels"]
+    if _state["wild_raw_kernels"] is None:
+        pool = without_loudness(_state["pool"])
+        _state["wild_raw_kernels"] = all_input_kernels(pool.pcs, pool.raw, _state["kernels"].lengths)
+    return _state["wild_raw_kernels"]
 
 
 def ranks(values):
@@ -168,6 +181,10 @@ def shortlist_variants(model, rng, legacy=None):
     return variants
 
 
+def mode_coverage(modes, shortlist):
+    return float(np.mean([mask[shortlist].any() for mask in modes]))
+
+
 def measure(listener, model, trial, held_out, shortlist_rng):
     posterior = model.posterior
     u = listener.utility_at(trial)
@@ -190,15 +207,18 @@ def measure(listener, model, trial, held_out, shortlist_rng):
         "excess_logloss": float(kl.mean()),
         "overconfidence": float(np.abs(p_model - 0.5).mean()),
     }
+    if listener.modes:
+        oracle = np.argsort(-u, kind="stable")[:SHORTLIST]
+        row["mode_coverage_oracle"] = mode_coverage(listener.modes, oracle)
     measure_modes = len(listener.modes) > (0 if listener.family in HELDOUT_FAMILIES else 1)
     if measure_modes:
-        row["mode_coverage"] = float(np.mean([mask[diverse].any() for mask in listener.modes]))
-        row["mode_coverage_plain"] = float(np.mean([mask[plain].any() for mask in listener.modes]))
+        row["mode_coverage"] = mode_coverage(listener.modes, diverse)
+        row["mode_coverage_plain"] = mode_coverage(listener.modes, plain)
     row["shortlists"] = {}
     for name, shortlist in shortlist_variants(model, shortlist_rng, diverse).items():
         metrics = {"shortlist_regret": float((best - u[shortlist].max()) / gap)}
         if measure_modes:
-            metrics["mode_coverage"] = float(np.mean([mask[shortlist].any() for mask in listener.modes]))
+            metrics["mode_coverage"] = mode_coverage(listener.modes, shortlist)
         row["shortlists"][name] = metrics
     return row
 
@@ -229,8 +249,16 @@ def selector_seed_sequence(family, snr_index, rep, seed_set, name):
     return np.random.SeedSequence([*listener_entropy(family, snr_index, rep, seed_set), *name_key])
 
 
+def check_seed_set(family, seed_set):
+    if family in HELDOUT_FAMILIES and seed_set != "holdout":
+        raise ValueError("held-out families require --seed-set holdout")
+    if seed_set == "holdout" and family not in HELDOUT_FAMILIES:
+        raise ValueError("--seed-set holdout is reserved for held-out families")
+
+
 def session(job):
     family, snr_index, rep, strategy, budget, seed_set, compute_ceilings = job
+    check_seed_set(family, seed_set)
     pool, kernels = _state["pool"], _state["kernels"]
     n = len(pool.ids)
     seed = listener_seed_sequence(family, snr_index, rep, seed_set)
@@ -257,7 +285,7 @@ def session(job):
     if compute_ceilings:
         started = time.perf_counter()
         ceiling_pc = ceiling(listener.utility)
-        ceiling_raw = ridge_ceiling(listener.utility, _state["raw_kernels"])
+        ceiling_raw = ridge_ceiling(listener.utility, ceiling_kernels(family))
         ceiling_seconds = round(time.perf_counter() - started, 3)
     legacy_pilot = seed_set == "pilot" and strategy.name in PILOT_SELECTORS and strategy.name != "random"
     base = {"family": family, "snr": listener.snr, "rep": rep, "strategy": strategy.name,
@@ -313,8 +341,11 @@ def main(argv=None):
     parser.add_argument("--workers", type=int, default=cpus if "BURST_TASK" in os.environ else max(1, cpus - 2))
     parser.add_argument("--out", type=Path, default=Path("data/bench/results.jsonl"))
     args = parser.parse_args(burst_arguments(sys.argv[1:] if argv is None else argv))
-    if args.seed_set in ("pilot", "tune") and set(args.families).intersection(HELDOUT_FAMILIES):
-        parser.error("held-out families require --seed-set holdout or confirm")
+    try:
+        for family in args.families:
+            check_seed_set(family, args.seed_set)
+    except ValueError as error:
+        parser.error(str(error))
     if args.first_rep < 0 or args.reps < 1 or args.workers < 1 or args.budget < CHECKPOINTS[0]:
         parser.error(f"need first rep ≥ 0, reps and workers ≥ 1, and budget ≥ {CHECKPOINTS[0]}")
     try:

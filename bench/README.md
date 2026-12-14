@@ -91,15 +91,26 @@ The tuning composite equally weights accuracy, worst-family accuracy, liked area
 
 ## Held-out wild tastes
 
-Use `configs/holdout-check.toml` to confirm a frozen rule on `holdout` seeds. The grid pairs the page rule with the built-in `random` strategy for six listeners per family and SNR, at 400 comparisons each. The runner also accepts wild families on `confirm` seeds. The Markdown report gives them a dedicated scorecard, and JSON places their checkpoints under `heldout`. The tuning composite uses the standard families. Wild coverage includes every listener with at least one eligible basin, as defined in `listeners.py`.
+Use `configs/holdout-check.toml` to confirm a frozen rule on `holdout` seeds. The grid pairs the page rule with the built-in `random` strategy for six listeners per family and SNR, at 400 comparisons each. Wild families require `holdout` seeds, which are reserved for these families. The Markdown report gives them a dedicated scorecard, and JSON places their checkpoints under `heldout`. The tuning composite uses the standard families.
 
-Calibration used the 857-voice pool and 24 draws per family with `SeedSequence([0x57494C44, family_index, rep])`, indexed in `HELDOUT_FAMILIES` order. Only the cross-validated ceiling and basin counts were measured on these calibration draws.
+The wild generators and their all-input ceilings omit absolute-loudness measurements. `wild-mix` includes one standard-family taste at a 10–35% variance weight. Liked areas use up to four of the highest qualifying basins on a 10-nearest-neighbor graph of standardized PCs and raw measurements without absolute loudness. Each basin needs at least three voices in the top utility decile and a peak at least 75% of the way from mean to best utility. Wild coverage includes every listener with at least one eligible basin. For any listener with areas, `mode_coverage_oracle` gives the fraction covered by the 10 highest-utility voices at that checkpoint, breaking utility ties by pool order. The held-out shortlist scorecard shows this alongside strategy coverage.
 
-| Family | PCA ceiling mean | All-input ceiling mean | All-input ceiling 10th–90th percentile | Liked areas per taste (min–max) |
+Calibration used the 857-voice pool and 24 draws per family with `SeedSequence([0x57494C44, family_index, rep])`, indexed in `HELDOUT_FAMILIES` order. The ceiling table uses the revised wild generators and initial utility.
+
+| Family | PCA ceiling mean | All-input ceiling mean | All-input ceiling 10th–90th percentile |
+|---|---:|---:|---:|
+| `wild-gp` | 0.479 | 0.626 | 0.431–0.804 |
+| `wild-net` | 0.618 | 0.837 | 0.753–0.952 |
+| `wild-tree` | 0.497 | 0.572 | 0.471–0.651 |
+| `wild-mix` | 0.524 | 0.683 | 0.573–0.825 |
+
+The same cross-validation with a linear-only kernel reached 0.95 Spearman for two of the 24 network draws and zero draws in each of the other families.
+
+| Family | Liked areas before, mean (range) | Liked areas after, mean (range) | True top-10 coverage before | True top-10 coverage after |
 |---|---:|---:|---:|---:|
-| `wild-gp` | 0.455 | 0.631 | 0.504–0.812 | 4–13 |
-| `wild-net` | 0.613 | 0.846 | 0.738–0.933 | 2–14 |
-| `wild-tree` | 0.462 | 0.590 | 0.488–0.673 | 4–14 |
-| `wild-mix` | 0.536 | 0.683 | 0.550–0.826 | 3–12 |
+| `wild-gp` | 9.00 (4–13) | 3.38 (2–4) | 0.575 | 1.000 |
+| `wild-net` | 8.42 (2–14) | 3.50 (1–4) | 0.686 | 0.990 |
+| `wild-tree` | 8.96 (4–14) | 3.50 (1–4) | 0.573 | 1.000 |
+| `wild-mix` | 8.79 (3–12) | 3.42 (1–4) | 0.684 | 1.000 |
 
-As a check for near-linear tastes, the same cross-validation with a linear-only kernel reached 0.95 Spearman for one of the 24 network draws and zero draws in each of the other families.
+Coverage in this table uses the initial utility. After 400 comparisons' worth of simulated drift, mean true top-10 coverage ranged from 0.917 to 1.000 across families. Among the 91 draws with multiple areas, the best voice and its nine nearest neighbors always missed at least one area.

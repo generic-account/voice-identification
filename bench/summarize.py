@@ -90,8 +90,11 @@ def score(rows, *, include_composite=True):
             "shortlist_regret": regret,
             "composite": mean(terms) if include_composite and all(value is not None for value in terms) else None,
         }
-    return {"accuracy": accuracy, "worst_family": worst, "worst_family_accuracy": worst_score,
-            "honesty": honesty, "per_family": family_scores, "shortlists": shortlists}
+    result = {"accuracy": accuracy, "worst_family": worst, "worst_family_accuracy": worst_score,
+              "honesty": honesty, "per_family": family_scores, "shortlists": shortlists}
+    if not include_composite:
+        result["mode_coverage_oracle"] = family_average(real, lambda row: row.get("mode_coverage_oracle"))
+    return result
 
 
 def interval(point, samples, count):
@@ -324,10 +327,14 @@ def print_scorecard(rows, card, checkpoints, *, include_composite):
                 ["Accuracy", "Worst family", "Worst family accuracy", "Honesty"],
                 [[name, data["accuracy"], data["worst_family"], data["worst_family_accuracy"], data["honesty"]]
                  for name, data in scores.items()])
+        coverage_columns = ["Liked areas found"]
+        if not include_composite:
+            coverage_columns.append("Liked areas found by the true top 10")
         section("Shortlist scorecard", "Strategy",
-                ["Variant", "Liked areas found", "Regret"] + (["Composite"] if include_composite else []),
-                [[name, variant, values["mode_coverage"], values["shortlist_regret"],
-                  *([values["composite"]] if include_composite else [])]
+                ["Variant", *coverage_columns, "Regret"] + (["Composite"] if include_composite else []),
+                [[name, variant, values["mode_coverage"],
+                  *([] if include_composite else [data["mode_coverage_oracle"]]),
+                  values["shortlist_regret"], *([values["composite"]] if include_composite else [])]
                  for name, data in scores.items() for variant, values in data["shortlists"].items()])
         families = sorted({family for data in scores.values() for family in data["per_family"]})
         if families:

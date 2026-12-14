@@ -7,15 +7,15 @@ the models are tested outside their own assumptions.
 
 The held-out wild families are for confirmation only. Their liked areas are
 inferred from the initial utility. On a symmetric 10-nearest-neighbor graph over
-standardized PCs, raw measurements and residuals, keep the top 10% of voices
-(including cutoff ties). Merge connected equal-utility voices into plateaus.
-Each plateau flows to its highest adjacent plateau if that plateau is strictly
-higher, with ties resolved by pool order. A peak's basin is a liked area if it
-contains at least three voices and the peak reaches halfway from the pool mean
-to the best utility.
+standardized PCs and raw measurements without absolute loudness, keep the top 10%
+of voices (including cutoff ties). Merge connected equal-utility voices into
+plateaus. Each plateau flows to its highest adjacent plateau if that plateau is
+strictly higher, with ties resolved by pool order. Keep at most the four highest
+peaks whose basin contains at least three voices and whose utility reaches 75%
+of the way from the pool mean to the best utility.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 from scipy.sparse import csr_matrix
@@ -23,7 +23,7 @@ from scipy.sparse.csgraph import connected_components
 from scipy.spatial.distance import cdist, pdist, squareform
 from scipy.special import ndtr as norm_cdf
 
-from .model import matern52
+from .model import LEVEL_LABELS, matern52
 from .voices import standardize
 
 FAMILIES = [
@@ -107,13 +107,22 @@ def basins(contributions, heights):
     return [(strongest == m) & (contributions[:, m] >= 0.5 * heights[m]) for m in range(len(heights))]
 
 
+def without_loudness(pool):
+    """Keep the raw measurements and matching residuals permitted as model inputs."""
+    if LEVEL_LABELS.isdisjoint(pool.raw_names):
+        return pool
+    keep = [i for i, name in enumerate(pool.raw_names) if name not in LEVEL_LABELS]
+    return replace(pool, raw=pool.raw[:, keep], raw_names=[pool.raw_names[i] for i in keep],
+                   residual=pool.residual[:, keep])
+
+
 def wild_modes(pool, utility):
     """Find disjoint high-utility basins, including when a tree creates tied leaves."""
     if len(utility) < 3 or utility.max() == utility.min():
         return []
     cutoff = np.sort(utility)[-((len(utility) + 9) // 10)]
     top = np.flatnonzero(utility >= cutoff)
-    points = standardize(np.column_stack((pool.pcs, pool.raw, pool.residual)))
+    points = standardize(np.column_stack((pool.pcs, without_loudness(pool).raw)))
     distance = cdist(points[top], points, metric="sqeuclidean")
     distance[np.arange(len(top)), top] = np.inf
     neighbors = np.argsort(distance, axis=1, kind="stable")[:, :min(10, len(points) - 1)]
@@ -146,17 +155,20 @@ def wild_modes(pool, utility):
         roots[index] = roots[higher]
 
     basin = roots[rank[labels]]
-    minimum_height = (utility.mean() + utility.max()) / 2
+    minimum_height = utility.mean() + 0.75 * (utility.max() - utility.mean())
     modes = []
     for peak, size in enumerate(np.bincount(basin, minlength=count)):
         if size >= 3 and heights[first[order[peak]]] >= minimum_height:
             mask = np.zeros(len(points), dtype=bool)
             mask[top[basin == peak]] = True
             modes.append(mask)
+            if len(modes) == 4:
+                break
     return modes
 
 
 def wild_inputs(pool, rng):
+    pool = without_loudness(pool)
     blocks = []
     for matrix in (pool.pcs, pool.raw, pool.residual):
         columns = rng.choice(matrix.shape[1], size=min(matrix.shape[1], rng.integers(2, 5)),
@@ -204,10 +216,12 @@ def wild_tree(pool, rng):
         values[~left] = grow(raw[~left], depth - 1)
         return values
 
-    return sum(grow(pool.raw, rng.integers(2, 5)) for _ in range(rng.integers(3, 7)))
+    raw = without_loudness(pool).raw
+    return sum(grow(raw, rng.integers(2, 5)) for _ in range(rng.integers(3, 7)))
 
 
 def wild_mix(pool, rng):
+    pool = without_loudness(pool)
     components = rng.choice(list(WILD_GENERATORS), size=rng.integers(2, 4), replace=False)
     standard = rng.choice([family for family in FAMILIES if family not in ("null", "shared")])
     weights = rng.dirichlet(np.ones(len(components)))
@@ -304,6 +318,8 @@ def formant_columns(pool):
 
 def make_listener(family, snr, pool, seed, budget):
     rng = np.random.default_rng(seed)
+    if family in HELDOUT_FAMILIES:
+        pool = without_loudness(pool)
     utility, modes, text = make_utility(family, pool, rng)
     drift = latent_directions(pool, rng, 1, "dense")[:, 0]
     return Listener(

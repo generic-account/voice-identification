@@ -12,7 +12,7 @@ from unittest.mock import patch
 import numpy as np
 
 from bench import run
-from bench.listeners import FAMILIES, HELDOUT_FAMILIES
+from bench.listeners import FAMILIES, HELDOUT_FAMILIES, Listener
 from bench.model import Model
 from bench.strategies import STRATEGIES, Selector, Strategy, load_strategies
 from bench.voices import Pool
@@ -106,13 +106,21 @@ class SessionTest(unittest.TestCase):
         with patch.object(run, "load_pool", return_value=cls.pool):
             run.setup()
 
-    def test_wild_families_reject_pilot_and_tune_before_running(self):
-        for seed_set in ("pilot", "tune"):
+    def test_seed_set_restrictions_apply_at_cli_and_session_entry_points(self):
+        cases = [
+            *(("wild-gp", seed_set, "held-out families require --seed-set holdout")
+              for seed_set in ("pilot", "tune", "confirm")),
+            ("monotone", "holdout", "--seed-set holdout is reserved for held-out families"),
+        ]
+        for family, seed_set, message in cases:
             errors = io.StringIO()
-            with self.subTest(seed_set=seed_set), redirect_stderr(errors), self.assertRaises(SystemExit) as failure:
-                run.main(["--seed-set", seed_set, "--families", "monotone", "wild-gp"])
-            self.assertEqual(failure.exception.code, 2)
-            self.assertIn("held-out families require --seed-set holdout or confirm", errors.getvalue())
+            with self.subTest(family=family, seed_set=seed_set):
+                with redirect_stderr(errors), self.assertRaises(SystemExit) as failure:
+                    run.main(["--seed-set", seed_set, "--families", family])
+                self.assertEqual(failure.exception.code, 2)
+                self.assertIn(message, errors.getvalue())
+                with self.assertRaisesRegex(ValueError, message):
+                    run.session((family, 0, 0, STRATEGIES["random"], 10, seed_set, False))
 
     def test_all_wild_families_run_on_a_voice_fixture(self):
         config = Path(__file__).resolve().parents[1] / "configs" / "round2-rawmix-lag.json"
@@ -139,6 +147,8 @@ class SessionTest(unittest.TestCase):
             self.assertEqual((row["seed_set"], row["budget"]), ("holdout", 30))
             self.assertTrue(np.isfinite(row["spearman"]))
             self.assertTrue(np.isfinite(row["shortlist_regret"]))
+            if "mode_coverage" in row:
+                self.assertIn("mode_coverage_oracle", row)
             if row["strategy"] == page:
                 self.assertTrue(np.isfinite(row["ceiling"]))
                 self.assertTrue(np.isfinite(row["ceiling_raw"]))
@@ -154,6 +164,17 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(first["seed_set"], "confirm")
         self.assertTrue(np.isfinite(first["ceiling_raw"]))
         self.assertTrue(all("mode_coverage" in item for item in first["shortlists"].values()))
+
+    def test_oracle_scores_one_mode_against_utility_at_the_checkpoint(self):
+        utility = np.arange(len(self.pool.ids), dtype=float)
+        listener = Listener("multi", 0.5, utility, -2 * utility, 1, 0, 0, 0, 20,
+                            modes=[utility < 10])
+        model = Model(run._state["kernels"], "gp")
+        model.add(0, 1, True)
+        pairs = (np.array([0]), np.array([1]))
+        row = run.measure(listener, model, 20, pairs, np.random.default_rng(0))
+        self.assertEqual(row["mode_coverage_oracle"], 1)
+        self.assertNotIn("mode_coverage", row)
 
     def test_ceilings_are_calculated_once_by_first_requested_strategy(self):
         with TemporaryDirectory() as root:
