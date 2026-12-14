@@ -148,10 +148,12 @@ Full log, tables and configs: `docs/research/search-round-2.md`; results in
   the only upgrade that helped every rule (+0.02 composite, higher accuracy), but it finds fewer
   liked areas with two rules. learn_mix finds the most liked areas with the mix rule. ARD, BMA,
   additive kernels and lapse 0.1 did not help.
-- **Final comparison**, running at the time of writing: 13 strategies on the confirm seeds at
-  400 comparisons (`bench/configs/round2-final.json`). These are the 3 finalists, each with and
-  without raw inputs, learn_mix variants, refit lag 18, and random. Its winner becomes
-  `LISTENER_STRATEGY`.
+- **Final comparison** (13 strategies, confirm seeds, 400 comparisons, all families): the
+  page now uses **`mix-bald50-modes50-w40+ep-raw`**. Its composite is 0.765, against 0.711 for
+  the provisional mv rule and 0.676 for random. Against mv it gains +0.075 accuracy and +0.167
+  liked areas found, with 95% intervals excluding zero. Its worst family is the best of the 13.
+  Only raw+learn_mix scored higher (+0.017 accuracy, CI [+0.004, +0.029]). A refit lag of 18
+  had no measurable cost.
 - **Browser.** `web/gp.mjs` (EP, pc10 and pc10+raw inputs; ARD, learn_mix and additive are not
   ported) and `web/acquire.mjs` (the rules) match Python within 1e-9 to 1e-15 (parity tests in
   `tests/`). Refits run in a second worker and apply 18 votes later (`refitLag`), so the page
@@ -159,12 +161,12 @@ Full log, tables and configs: `docs/research/search-round-2.md`; results in
   are masked in every rule.
 
 ### In progress / not started
-- Pick `LISTENER_STRATEGY` from the final comparison. If learn_mix wins, it needs a browser port
-  first: it uses a continuous optimisation step that is not ported.
+- Port learn_mix to the browser (`mix-bald50-modes50-w40+ep-rawmix`), then measure it with a refit
+  lag before switching the page to it.
 
 ## Next steps, in priority order
 Steps 1 and 2 below are done (see "Adaptive search"). Remaining:
-- set `LISTENER_STRATEGY` from the final comparison and re-check the page in a browser;
+- the learn_mix port above;
 - step 3, then the PC1 listening task, deployment (ask the owner before exposing anything), and a
   README refresh.
 
