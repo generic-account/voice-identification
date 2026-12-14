@@ -1,0 +1,10 @@
+tasks = [
+  { args = "--config bench/configs/round2-tune2.json --seed-set tune --reps 3 --first-rep 8 --budget 200 --families null" },
+  { args = "--config bench/configs/round2-tune2.json --seed-set tune --reps 3 --first-rep 8 --budget 200 --families monotone" },
+  { args = "--config bench/configs/round2-tune2.json --seed-set tune --reps 3 --first-rep 8 --budget 200 --families threshold peak" },
+  { args = "--config bench/configs/round2-tune2.json --seed-set tune --reps 6 --first-rep 8 --budget 200 --families multi" },
+  { args = "--config bench/configs/round2-tune2.json --seed-set tune --reps 6 --first-rep 14 --budget 200 --families multi" },
+  { args = "--config bench/configs/round2-tune2.json --seed-set tune --reps 3 --first-rep 8 --budget 200 --families ridge interaction" },
+  { args = "--config bench/configs/round2-tune2.json --seed-set tune --reps 3 --first-rep 8 --budget 200 --families offpca" },
+  { args = "--config bench/configs/round2-tune2.json --seed-set tune --reps 3 --first-rep 8 --budget 200 --families idiosyncratic shared" },
+]
