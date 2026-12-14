@@ -1428,8 +1428,8 @@ export class GpModel {
       if (![mixPriorSd, scalePriorSd].every(sd => Number.isFinite(sd) && sd > 0)) {
         throw new Error("prior standard deviations must be finite and positive");
       }
-      if (!Number.isSafeInteger(fitIterations) || fitIterations < 0) {
-        throw new Error("fitIterations must be a nonnegative integer");
+      if (!Number.isSafeInteger(fitIterations) || fitIterations < 1) {
+        throw new Error("fitIterations must be a positive integer (Python rejects fit_iterations < 1)");
       }
       Object.assign(this.options, { learnMix, mixPriorSd, scalePriorSd, fitIterations });
     }

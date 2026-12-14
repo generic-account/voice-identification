@@ -264,7 +264,9 @@ export function createGpMessageHandler(post, createRefitter = createWorkerRefitt
                 // Without a lag, only the last scheduled refit affects the restored state.
                 next.restore(comparisons);
               }
-              // A fresh history skips refits that a later lagged application supersedes.
+              // A fresh history skips refits that a later lagged application supersedes. With
+              // learn_mix each search warm-starts from the previous one, so the model has to run
+              // them all in order (_recordLagPrefix does nothing then) and restores take longer.
               if (!next.T) next._recordLagPrefix(comparisons, at => startRefit(nextRefitter, comparisons.slice(0, at)));
               for (let i = next.T; i < comparisons.length; i++) {
                 const wait = next._append(...comparisons[i], previous => startRefit(nextRefitter, comparisons.slice(0, i + 1), previous));
