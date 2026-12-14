@@ -1,0 +1,14 @@
+tasks = [
+  { args = "--config bench/configs/round2-tune3-model.json --seed-set tune --reps 3 --first-rep 20 --budget 200 --families null" },
+  { args = "--config bench/configs/round2-tune3-model.json --seed-set tune --reps 3 --first-rep 20 --budget 200 --families monotone" },
+  { args = "--config bench/configs/round2-tune3-model.json --seed-set tune --reps 3 --first-rep 20 --budget 200 --families threshold" },
+  { args = "--config bench/configs/round2-tune3-model.json --seed-set tune --reps 3 --first-rep 20 --budget 200 --families peak" },
+  { args = "--config bench/configs/round2-tune3-model.json --seed-set tune --reps 3 --first-rep 20 --budget 200 --families multi" },
+  { args = "--config bench/configs/round2-tune3-model.json --seed-set tune --reps 3 --first-rep 23 --budget 200 --families multi" },
+  { args = "--config bench/configs/round2-tune3-model.json --seed-set tune --reps 3 --first-rep 26 --budget 200 --families multi" },
+  { args = "--config bench/configs/round2-tune3-model.json --seed-set tune --reps 3 --first-rep 29 --budget 200 --families multi" },
+  { args = "--config bench/configs/round2-tune3-model.json --seed-set tune --reps 3 --first-rep 20 --budget 200 --families ridge" },
+  { args = "--config bench/configs/round2-tune3-model.json --seed-set tune --reps 3 --first-rep 20 --budget 200 --families interaction" },
+  { args = "--config bench/configs/round2-tune3-model.json --seed-set tune --reps 3 --first-rep 20 --budget 200 --families offpca" },
+  { args = "--config bench/configs/round2-tune3-model.json --seed-set tune --reps 3 --first-rep 20 --budget 200 --families idiosyncratic shared" },
+]

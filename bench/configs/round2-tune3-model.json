@@ -1,0 +1,398 @@
+[
+ {
+  "name": "random",
+  "model": "gp",
+  "rule": "random",
+  "epsilon": 0
+ },
+ {
+  "name": "tt-b0.5-e0.15-cov+fisher",
+  "model": "gp",
+  "rule": "top-two-thompson",
+  "epsilon": 0.15,
+  "rule_options": {
+   "explore": "coverage",
+   "top-two-thompson": {
+    "beta": 0.5
+   }
+  }
+ },
+ {
+  "name": "tt-b0.5-e0.15-cov+hess",
+  "model": "gp",
+  "rule": "top-two-thompson",
+  "epsilon": 0.15,
+  "rule_options": {
+   "explore": "coverage",
+   "top-two-thompson": {
+    "beta": 0.5
+   }
+  },
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "tt-b0.5-e0.15-cov+ep",
+  "model": "gp",
+  "rule": "top-two-thompson",
+  "epsilon": 0.15,
+  "rule_options": {
+   "explore": "coverage",
+   "top-two-thompson": {
+    "beta": 0.5
+   }
+  },
+  "model_options": {
+   "evidence": "ep"
+  }
+ },
+ {
+  "name": "tt-b0.5-e0.15-cov+epfit",
+  "model": "gp",
+  "rule": "top-two-thompson",
+  "epsilon": 0.15,
+  "rule_options": {
+   "explore": "coverage",
+   "top-two-thompson": {
+    "beta": 0.5
+   }
+  },
+  "model_options": {
+   "evidence": "ep",
+   "lapse": "fit"
+  }
+ },
+ {
+  "name": "modes-r1-n30+fisher",
+  "model": "gp",
+  "rule": "modes",
+  "epsilon": 0.15,
+  "rule_options": {
+   "modes": {
+    "radius": 1.0,
+    "recent": 30
+   }
+  }
+ },
+ {
+  "name": "modes-r1-n30+hess",
+  "model": "gp",
+  "rule": "modes",
+  "epsilon": 0.15,
+  "rule_options": {
+   "modes": {
+    "radius": 1.0,
+    "recent": 30
+   }
+  },
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "modes-r1-n30+ep",
+  "model": "gp",
+  "rule": "modes",
+  "epsilon": 0.15,
+  "rule_options": {
+   "modes": {
+    "radius": 1.0,
+    "recent": 30
+   }
+  },
+  "model_options": {
+   "evidence": "ep"
+  }
+ },
+ {
+  "name": "modes-r1-n30+epfit",
+  "model": "gp",
+  "rule": "modes",
+  "epsilon": 0.15,
+  "rule_options": {
+   "modes": {
+    "radius": 1.0,
+    "recent": 30
+   }
+  },
+  "model_options": {
+   "evidence": "ep",
+   "lapse": "fit"
+  }
+ },
+ {
+  "name": "mv-f0.3-b2+fisher",
+  "model": "gp",
+  "rule": "maxvar",
+  "epsilon": 0.15,
+  "rule_options": {
+   "maxvar": {
+    "top_fraction": 0.3,
+    "beta": 2.0
+   }
+  }
+ },
+ {
+  "name": "mv-f0.3-b2+hess",
+  "model": "gp",
+  "rule": "maxvar",
+  "epsilon": 0.15,
+  "rule_options": {
+   "maxvar": {
+    "top_fraction": 0.3,
+    "beta": 2.0
+   }
+  },
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "mv-f0.3-b2+ep",
+  "model": "gp",
+  "rule": "maxvar",
+  "epsilon": 0.15,
+  "rule_options": {
+   "maxvar": {
+    "top_fraction": 0.3,
+    "beta": 2.0
+   }
+  },
+  "model_options": {
+   "evidence": "ep"
+  }
+ },
+ {
+  "name": "mv-f0.3-b2+epfit",
+  "model": "gp",
+  "rule": "maxvar",
+  "epsilon": 0.15,
+  "rule_options": {
+   "maxvar": {
+    "top_fraction": 0.3,
+    "beta": 2.0
+   }
+  },
+  "model_options": {
+   "evidence": "ep",
+   "lapse": "fit"
+  }
+ },
+ {
+  "name": "mix-bald50-modes50-w40+fisher",
+  "model": "gp",
+  "rule": "mix",
+  "epsilon": 0.15,
+  "rule_options": {
+   "warmup": 40,
+   "mix": {
+    "bald": 0.5,
+    "modes": 0.5
+   }
+  }
+ },
+ {
+  "name": "mix-bald50-modes50-w40+hess",
+  "model": "gp",
+  "rule": "mix",
+  "epsilon": 0.15,
+  "rule_options": {
+   "warmup": 40,
+   "mix": {
+    "bald": 0.5,
+    "modes": 0.5
+   }
+  },
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "mix-bald50-modes50-w40+ep",
+  "model": "gp",
+  "rule": "mix",
+  "epsilon": 0.15,
+  "rule_options": {
+   "warmup": 40,
+   "mix": {
+    "bald": 0.5,
+    "modes": 0.5
+   }
+  },
+  "model_options": {
+   "evidence": "ep"
+  }
+ },
+ {
+  "name": "mix-bald50-modes50-w40+epfit",
+  "model": "gp",
+  "rule": "mix",
+  "epsilon": 0.15,
+  "rule_options": {
+   "warmup": 40,
+   "mix": {
+    "bald": 0.5,
+    "modes": 0.5
+   }
+  },
+  "model_options": {
+   "evidence": "ep",
+   "lapse": "fit"
+  }
+ },
+ {
+  "name": "mi-area-r0.8-s64-c32+fisher",
+  "model": "gp",
+  "rule": "maxinfo",
+  "epsilon": 0.15,
+  "rule_options": {
+   "maxinfo": {
+    "condition": "cluster",
+    "radius": 0.8,
+    "draws": 64,
+    "candidates": 32
+   }
+  }
+ },
+ {
+  "name": "mi-area-r0.8-s64-c32+hess",
+  "model": "gp",
+  "rule": "maxinfo",
+  "epsilon": 0.15,
+  "rule_options": {
+   "maxinfo": {
+    "condition": "cluster",
+    "radius": 0.8,
+    "draws": 64,
+    "candidates": 32
+   }
+  },
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "mi-area-r0.8-s64-c32+ep",
+  "model": "gp",
+  "rule": "maxinfo",
+  "epsilon": 0.15,
+  "rule_options": {
+   "maxinfo": {
+    "condition": "cluster",
+    "radius": 0.8,
+    "draws": 64,
+    "candidates": 32
+   }
+  },
+  "model_options": {
+   "evidence": "ep"
+  }
+ },
+ {
+  "name": "mi-area-r0.8-s64-c32+epfit",
+  "model": "gp",
+  "rule": "maxinfo",
+  "epsilon": 0.15,
+  "rule_options": {
+   "maxinfo": {
+    "condition": "cluster",
+    "radius": 0.8,
+    "draws": 64,
+    "candidates": 32
+   }
+  },
+  "model_options": {
+   "evidence": "ep",
+   "lapse": "fit"
+  }
+ },
+ {
+  "name": "tt-b0.5+fisher",
+  "model": "gp",
+  "rule": "top-two-thompson",
+  "epsilon": 0.15,
+  "rule_options": {
+   "top-two-thompson": {
+    "beta": 0.5
+   }
+  }
+ },
+ {
+  "name": "tt-b0.5+hess",
+  "model": "gp",
+  "rule": "top-two-thompson",
+  "epsilon": 0.15,
+  "rule_options": {
+   "top-two-thompson": {
+    "beta": 0.5
+   }
+  },
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "tt-b0.5+ep",
+  "model": "gp",
+  "rule": "top-two-thompson",
+  "epsilon": 0.15,
+  "rule_options": {
+   "top-two-thompson": {
+    "beta": 0.5
+   }
+  },
+  "model_options": {
+   "evidence": "ep"
+  }
+ },
+ {
+  "name": "tt-b0.5+epfit",
+  "model": "gp",
+  "rule": "top-two-thompson",
+  "epsilon": 0.15,
+  "rule_options": {
+   "top-two-thompson": {
+    "beta": 0.5
+   }
+  },
+  "model_options": {
+   "evidence": "ep",
+   "lapse": "fit"
+  }
+ },
+ {
+  "name": "bald-e0.15+fisher",
+  "model": "gp",
+  "rule": "bald",
+  "epsilon": 0.15
+ },
+ {
+  "name": "bald-e0.15+hess",
+  "model": "gp",
+  "rule": "bald",
+  "epsilon": 0.15,
+  "model_options": {
+   "evidence": "hessian"
+  }
+ },
+ {
+  "name": "bald-e0.15+ep",
+  "model": "gp",
+  "rule": "bald",
+  "epsilon": 0.15,
+  "model_options": {
+   "evidence": "ep"
+  }
+ },
+ {
+  "name": "bald-e0.15+epfit",
+  "model": "gp",
+  "rule": "bald",
+  "epsilon": 0.15,
+  "model_options": {
+   "evidence": "ep",
+   "lapse": "fit"
+  }
+ }
+]
