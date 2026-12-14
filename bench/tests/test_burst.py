@@ -1,8 +1,6 @@
 import io
 import json
 import os
-import subprocess
-import sys
 import tomllib
 import unittest
 from contextlib import chdir, redirect_stderr, redirect_stdout
@@ -110,60 +108,16 @@ class BurstTest(unittest.TestCase):
             manifest.write_text(json.dumps(completed) + "\n")
             self.assertEqual(merge(directory, output), (1, 1))
 
-    def test_setup_recreates_broken_venv_and_installs_only_for_wrong_pins(self):
+    def test_burst_config_pins_threads_and_uses_setup_script(self):
+        """Workers build the env with uv (Colab's Python cannot make venvs with pip)."""
         repo = Path(__file__).resolve().parents[2]
         config = tomllib.loads((repo / "burst.toml").read_text())
         self.assertIn("OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1", config["run"]["command"])
-        with TemporaryDirectory() as root:
-            directory = Path(root)
-            worker_python = directory / "python3"
-            worker_python.write_text(f"""#!{sys.executable}
-import os
-import shutil
-import sys
-from pathlib import Path
-
-args = sys.argv[1:]
-if args[:2] == ["-m", "venv"]:
-    target = Path(args[2]) / "bin"
-    target.mkdir(parents=True)
-    shutil.copy2(sys.argv[0], target / "python")
-elif args[:2] == ["-m", "pip"]:
-    if args[2] == "--version":
-        sys.exit(Path(sys.argv[0]).with_name("broken").exists())
-    with Path("pip-installs").open("a") as log:
-        print("install", file=log)
-else:
-    os.execv(sys.executable, [sys.executable, *args])
-""")
-            worker_python.chmod(0o755)
-            pins = (repo / "requirements-bench.txt").read_text()
-            (directory / "requirements-bench.txt").write_text(pins)
-            packages = directory / "packages"
-            packages.mkdir()
-            for pin in pins.splitlines():
-                name, version = pin.split("==")
-                (packages / f"{name}.py").write_text(f"__version__ = {version!r}\n")
-            venv_bin = directory / "venv/bin"
-            venv_bin.mkdir(parents=True)
-            (venv_bin / "python").symlink_to(worker_python)
-            broken = venv_bin / "broken"
-            broken.touch()
-            env = {**os.environ, "BURST_ENV": root, "PATH": root + os.pathsep + os.environ["PATH"],
-                   "PYTHONPATH": str(packages), "PYTHONDONTWRITEBYTECODE": "1"}
-
-            def setup():
-                subprocess.run(["sh", "-c", config["env"]["setup"]], cwd=directory, env=env, check=True)
-
-            setup()
-            self.assertFalse(broken.exists())
-            installs = directory / "pip-installs"
-            self.assertFalse(installs.exists())
-            setup()
-            self.assertFalse(installs.exists())
-            (packages / "scipy.py").write_text("__version__ = '0.0'\n")
-            setup()
-            self.assertEqual(installs.read_text(), "install\n")
+        self.assertEqual(config["env"]["setup"], "bash bench/burst-setup.sh")
+        self.assertIn("bench/burst-setup.sh", config["env"]["files"])
+        script = (repo / "bench/burst-setup.sh").read_text()
+        self.assertIn("-r requirements-bench.txt", script)
+        self.assertIn('"$BURST_ENV/venv"', script)
 
 
 if __name__ == "__main__":
