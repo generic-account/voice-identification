@@ -49,11 +49,22 @@ and the license, and identifies the audio as excerpts.
    gh release upload site-data data/site.tar.gz --clobber
    ```
 
-3. In **Actions → Deploy listener to GitHub Pages**, run the workflow on `main`. Run it again
-   after replacing the asset. Pushes to `main` that change `web/` or the workflow deploy
-   automatically. The workflow uses the latest `web/` files from the triggering commit with the
-   data from the release.
+3. Nothing needs clicking. Pushes to `main` that change `web/` or the workflow deploy
+   automatically, using the latest `web/` files with the data from the release. After replacing
+   only the release asset, start a deploy through the API:
+
+   ```sh
+   gh api -X POST repos/<owner>/voice-identification/actions/workflows/pages.yml/dispatches -f ref=main
+   ```
 
 Votes and stars made on Pages stay in the user's browser profile for the Pages origin.
 Browsers keep the local listener's session under its localhost origin, so the owner's existing
 votes stay there. The release bundle contains only the site and its public listening data.
+
+## Current deployment
+
+Live since 2026-12-14 at https://generic-account.github.io/voice-identification/ (Pages source:
+GitHub Actions; the `github-pages` environment deploys from `main` only). The `site-data` release
+holds the full build: 7,688 clips, 857 voices, a 333 MB bundle, 342 MB unpacked. The owner's
+earlier localhost votes were not migrated (owner's decision); on Pages, votes live only in
+browser storage, which the owner accepted.

@@ -174,8 +174,10 @@ Full log, tables and configs: `docs/research/search-round-2.md`; results in
 ## Next steps, in priority order
 Steps 1 and 2 below are done (see "Adaptive search"). Remaining:
 - fit the noise level from the owner's votes once there are about 100 (step 3);
-- step 3, then the PC1 listening task, deployment (ask the owner before exposing anything), and a
-  README refresh.
+- step 3, then the PC1 listening task and a README refresh.
+- Deployment is done (2026-12-14): https://generic-account.github.io/voice-identification/ via GitHub
+  Pages, audio as the `site-data` release asset, never in git. See `docs/deploy.md`. The owner
+  allows pushes to `main`, which deploy automatically.
 
 Original list:
 1. **Finish choosing the search strategy.**
