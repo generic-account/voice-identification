@@ -149,7 +149,8 @@ Full log, tables and configs: `docs/research/search-round-2.md`; results in
   liked areas with two rules. learn_mix finds the most liked areas with the mix rule. ARD, BMA,
   additive kernels and lapse 0.1 did not help.
 - **Final comparison** (13 strategies, confirm seeds, 400 comparisons, all families): the
-  page now uses **`mix-bald50-modes50-w40+ep-raw`**. Its composite is 0.765, against 0.711 for
+  final winner was **`mix-bald50-modes50-w40+ep-raw`**; the page now runs its learn_mix variant
+  (see below). Its composite is 0.765, against 0.711 for
   the provisional mv rule and 0.676 for random. Against mv it gains +0.075 accuracy and +0.167
   liked areas found, with 95% intervals excluding zero. Its worst family is the best of the 13.
   Only raw+learn_mix scored higher (+0.017 accuracy, CI [+0.004, +0.029]). A refit lag of 18
@@ -161,12 +162,12 @@ Full log, tables and configs: `docs/research/search-round-2.md`; results in
   are masked in every rule.
 
 ### In progress / not started
-- Port learn_mix to the browser (`mix-bald50-modes50-w40+ep-rawmix`), then measure it with a refit
-  lag before switching the page to it.
+- Done 2026-12-14: learn_mix is ported, and the page uses `mix-bald50-modes50-w40+ep-rawmix` with refit
+  lag 18. Against mix+raw it has accuracy +0.020 [+0.008, +0.032], and liked areas are level.
 
 ## Next steps, in priority order
 Steps 1 and 2 below are done (see "Adaptive search"). Remaining:
-- the learn_mix port above;
+- fit the noise level from the owner's votes once there are about 100 (step 3);
 - step 3, then the PC1 listening task, deployment (ask the owner before exposing anything), and a
   README refresh.
 

@@ -3,7 +3,7 @@ import { speakerId, votesToComparisons } from "./voices-model.mjs";
 
 // Winner of the round-2 final comparison (confirm seeds, 400 comparisons). See
 // docs/research/search-round-2.md.
-export const LISTENER_STRATEGY = "mix-bald50-modes50-w40+ep-raw";
+export const LISTENER_STRATEGY = "mix-bald50-modes50-w40+ep-rawmix";
 
 function taskClips(clips, pool, task, hidden) {
   const groups = new Map();

@@ -237,3 +237,26 @@ On the 857-voice pool with simulated comparisons, Node timed fixed-lapse EP refi
 (50 comparisons), 0.775 s (100), 5.567 s (200) and 45.521 s (400). A lag of 18 allows 144–270 s
 at the owner's 8–15 s per vote and covers the earlier reported upper end of about 130 s at
 400 comparisons. Lagged search quality is still to be measured on the benchmark scorecard.
+
+### learn_mix in the browser, with refit lag
+learn_mix (pc10+raw, EP, fixed lapse) is ported to `web/gp.mjs`. Its projected L-BFGS stage
+matches Python: optimum within 2.8e-14 and posterior means within 3e-13 on the real pool. Refit
+lag is now allowed with learn_mix in both languages. `bench/configs/round2-rawmix-lag.toml`
+ran `mix-bald50-modes50-w40+ep-rawmix-lag18` on the same confirm seeds as the final comparison.
+Results are in `data/bench/round2/rawmix-lag.jsonl` and `rawmix-lag-summary.{json,md}`.
+
+| Strategy | Composite | Accuracy | Worst family | Liked areas (spacing-0.6) |
+|---|---|---|---|---|
+| mix-bald50-modes50-w40+ep-rawmix-lag18 | 0.771 | 1.014 | 0.882 | 0.748 |
+| mix-bald50-modes50-w40+ep-rawmix | 0.768 | 1.011 | 0.863 | 0.735 |
+| mix-bald50-modes50-w40+ep-raw | 0.765 | 0.994 | 0.867 | 0.732 |
+
+Paired against mix+raw at 400, rawmix with lag 18 has accuracy +0.020 [+0.008, +0.032] and kNN-20
+regret −0.016 [−0.030, −0.002]. Liked areas are level (kNN-20 −0.006 [−0.110, +0.101]), and the
+worst family is +0.015. The lag costs nothing measurable.
+
+**Decision.** The listener now uses `mix-bald50-modes50-w40+ep-rawmix`. The worker gives it the
+default refit lag of 18, so it runs as the lag-18 entry above. Restores take about as long as with
+the raw grid rule (8.8 s at 205 votes, 86 s at 405 in Node, including the pending refit, which the
+page runs in the background). Each learned-mix search warm-starts from the previous one, so a
+restore replays them all, but each is cheaper than a grid search.
