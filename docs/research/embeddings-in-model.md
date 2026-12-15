@@ -291,3 +291,22 @@ The usual benchmark caveats apply:
 - the simulated noise, lapse and drift settings;
 - 60 standard listeners per taste source;
 - the PCA and ECAPA block sizes fixed at 10 components.
+
+## First check on the owner's real votes (2026-12-15)
+
+84 decisive votes, the live GP (EP evidence, learn_mix), 5-fold cross-validation repeated 10 times
+(`scripts/cv_owner_votes.py`). Change is held-out log loss against `current`, with a bootstrap
+interval over folds; folds from different repeats overlap, so the interval is optimistic.
+
+| Inputs | Held-out accuracy | Log loss | Change vs current |
+| --- | --- | --- | --- |
+| current (pc10+raw) | 0.639 | 0.655 | — |
+| pc10+raw+emb | 0.655 | 0.638 | −0.017 [−0.036, +0.001] |
+| pc10 | 0.598 | 0.686 | +0.031 [+0.001, +0.053] |
+| emb | 0.463 | 0.700 | +0.044 [+0.007, +0.075] |
+
+Chance is 0.500 accuracy and 0.693 log loss. Fitted on all 84 votes, the three-block weights sit
+at PC 0.2, raw 0.6, ECAPA 0.2 (a grid point), and the current model's PC share is 0.25. ECAPA alone
+predicts nothing; adding it to the current blend is at best a small gain that 84 votes cannot
+confirm. The measurements block carries most of the weight in both models. These votes were made
+before clip loudness was normalized.
