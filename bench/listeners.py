@@ -302,7 +302,10 @@ def make_utility(family, pool, rng):
         text = f"{base_text}, {share:.0%} per-voice taste, {len(loved)} loved voice(s)"
     elif family == "shared":
         # A common taste for higher pitch and resonance, plus a private one.
-        common = unit(pool.raw[:, [pool.raw_names.index("Pitch, mean (Hz)"), *formant_columns(pool)]].sum(axis=1))
+        if getattr(pool, "common", None) is not None:  # embedding tastes: see voices.taste_pool
+            common = unit(pool.common)
+        else:
+            common = unit(pool.raw[:, [pool.raw_names.index("Pitch, mean (Hz)"), *formant_columns(pool)]].sum(axis=1))
         private, modes, private_text = make_utility(rng.choice(["peak", "multi"]), pool, rng)
         alpha = rng.choice([0.25, 0.5])
         u = np.sqrt(alpha) * common + np.sqrt(1 - alpha) * unit(private)

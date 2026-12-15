@@ -1,0 +1,56 @@
+# Four model inputs (pc10+raw, pc10, emb, pc10+raw+emb) with the live page rule, on three taste
+# sources (docs/research/embeddings-in-model.md). Stage a copy of data/explorer/voices-emb.json in
+# offline-burst-inputs/ for the burst source snapshot; remove it after submission and keep it out of git.
+# Standard families: tune reps 300-302 at SNR 0.5 and 1.4. Held-out wild families (acoustic and mixed
+# tastes only): holdout reps 300-301. 848 sessions at budget 400; one task per taste and family.
+# Run with: burst sweep bench/configs/embeddings-in-model.toml --workers 1 --parallel 8 --queue --max-hours 3
+command = '''
+env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
+  BENCH_VOICES=offline-burst-inputs/voices-emb.json \
+  "$BURST_ENV/venv/bin/python" -m bench.run \
+  --config bench/configs/embeddings-in-model.json --embedding ECAPA \
+  --taste-features {taste} --seed-set {seed_set} --first-rep 300 --reps {reps} \
+  --families {family} --snr 0 2 --budget 400 --workers 1 \
+  --out "$BURST_OUT"/{taste}-{family}.jsonl
+'''
+
+tasks = [
+  { taste = "acoustic", family = "null", seed_set = "tune", reps = 3 },
+  { taste = "acoustic", family = "monotone", seed_set = "tune", reps = 3 },
+  { taste = "acoustic", family = "threshold", seed_set = "tune", reps = 3 },
+  { taste = "acoustic", family = "peak", seed_set = "tune", reps = 3 },
+  { taste = "acoustic", family = "multi", seed_set = "tune", reps = 3 },
+  { taste = "acoustic", family = "ridge", seed_set = "tune", reps = 3 },
+  { taste = "acoustic", family = "interaction", seed_set = "tune", reps = 3 },
+  { taste = "acoustic", family = "offpca", seed_set = "tune", reps = 3 },
+  { taste = "acoustic", family = "idiosyncratic", seed_set = "tune", reps = 3 },
+  { taste = "acoustic", family = "shared", seed_set = "tune", reps = 3 },
+  { taste = "emb", family = "null", seed_set = "tune", reps = 3 },
+  { taste = "emb", family = "monotone", seed_set = "tune", reps = 3 },
+  { taste = "emb", family = "threshold", seed_set = "tune", reps = 3 },
+  { taste = "emb", family = "peak", seed_set = "tune", reps = 3 },
+  { taste = "emb", family = "multi", seed_set = "tune", reps = 3 },
+  { taste = "emb", family = "ridge", seed_set = "tune", reps = 3 },
+  { taste = "emb", family = "interaction", seed_set = "tune", reps = 3 },
+  { taste = "emb", family = "offpca", seed_set = "tune", reps = 3 },
+  { taste = "emb", family = "idiosyncratic", seed_set = "tune", reps = 3 },
+  { taste = "emb", family = "shared", seed_set = "tune", reps = 3 },
+  { taste = "mixed", family = "null", seed_set = "tune", reps = 3 },
+  { taste = "mixed", family = "monotone", seed_set = "tune", reps = 3 },
+  { taste = "mixed", family = "threshold", seed_set = "tune", reps = 3 },
+  { taste = "mixed", family = "peak", seed_set = "tune", reps = 3 },
+  { taste = "mixed", family = "multi", seed_set = "tune", reps = 3 },
+  { taste = "mixed", family = "ridge", seed_set = "tune", reps = 3 },
+  { taste = "mixed", family = "interaction", seed_set = "tune", reps = 3 },
+  { taste = "mixed", family = "offpca", seed_set = "tune", reps = 3 },
+  { taste = "mixed", family = "idiosyncratic", seed_set = "tune", reps = 3 },
+  { taste = "mixed", family = "shared", seed_set = "tune", reps = 3 },
+  { taste = "acoustic", family = "wild-gp", seed_set = "holdout", reps = 2 },
+  { taste = "acoustic", family = "wild-net", seed_set = "holdout", reps = 2 },
+  { taste = "acoustic", family = "wild-tree", seed_set = "holdout", reps = 2 },
+  { taste = "acoustic", family = "wild-mix", seed_set = "holdout", reps = 2 },
+  { taste = "mixed", family = "wild-gp", seed_set = "holdout", reps = 2 },
+  { taste = "mixed", family = "wild-net", seed_set = "holdout", reps = 2 },
+  { taste = "mixed", family = "wild-tree", seed_set = "holdout", reps = 2 },
+  { taste = "mixed", family = "wild-mix", seed_set = "holdout", reps = 2 },
+]

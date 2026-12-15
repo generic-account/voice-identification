@@ -4,6 +4,11 @@ Usage:
   python -m bench.run --reps 4 --budget 200 --workers 5 --out data/bench/pilot.jsonl
   BENCH_VOICES and BENCH_TASTE_VOICES can point to separate catalogs with identical
   ordered voice IDs. Use a separate --out for each model/taste catalog combination.
+  --embedding ECAPA loads that embedding's axes (needed by "emb" model inputs), and
+  --taste-features emb|mixed draws tastes from them (bench.voices.taste_pool); use a
+  separate --out per taste source. With a distinct taste pool, ceiling_taste is the
+  ceiling over the taste's own features; with an embedding, ceiling_emb is the
+  ceiling over the embedding block the "emb" input reads.
 
 Every strategy meets the same listeners (same taste, same noise settings, same
 random answer stream), so differences come from the strategies, not luck of the draw.
@@ -29,10 +34,10 @@ import numpy as np
 
 from .listeners import (ALL_FAMILIES, FAMILIES, HELDOUT_FAMILIES, SIGNAL_TO_NOISE,
                         make_listener, without_loudness)
-from .model import Kernels, Model, matern52
+from .model import EMB_COMPONENTS, Kernels, Model, matern52
 from .results import SEED_SETS, read_rows, resume_key
 from .strategies import STRATEGIES, Selector, load_strategies
-from .voices import load_pool, standardize
+from .voices import TASTE_FEATURES, load_pool, standardize, taste_pool as build_taste_pool
 
 CHECKPOINTS = [10, 25, 50, 100, 150, 200, 300, 400]
 HELD_OUT_PAIRS = 3000
@@ -65,27 +70,35 @@ def shortlist_geometry(pcs):
     return distance, neighbors
 
 
-def load_pools():
-    pool = load_pool()
+def load_pools(embedding=None, taste_features="acoustic"):
+    options = {"embedding": embedding} if embedding else {}
+    pool = load_pool(**options)
     taste_path = os.environ.get("BENCH_TASTE_VOICES")
-    taste_pool = load_pool(taste_path) if taste_path else pool
+    taste_pool = load_pool(taste_path, **options) if taste_path else pool
+    taste_pool = build_taste_pool(taste_pool, taste_features)
     if taste_pool.ids != pool.ids:
         raise ValueError("model and taste pools must have identical ordered voice IDs")
     return pool, taste_pool
 
 
-def setup(pools=None):
+def setup(pools=None, taste_features="acoustic"):
     pool, taste_pool = load_pools() if pools is None else pools
     kernels = Kernels(pool)
     distance, neighbors = shortlist_geometry(pool.pcs)
     _state.update(pool=pool, taste_pool=taste_pool, kernels=kernels, distance=distance, neighbors=neighbors,
+                  taste_features=taste_features,
                   spacing=0.4 * kernels.median_distance,
                   raw_kernels=all_input_kernels(pool.pcs, pool.raw, kernels.lengths),
-                  wild_raw_kernels=None)
+                  wild_raw_kernels=None, taste_kernels={}, emb_kernels=None)
 
 
 def all_input_kernels(pcs, raw, lengths):
-    x = standardize(np.column_stack([pcs, raw]))
+    return feature_kernels(np.column_stack([pcs, raw]), lengths)
+
+
+def feature_kernels(features, lengths):
+    """Ceiling kernels over standardized features: 0.8 Matern at each length + 0.2 linear."""
+    x = standardize(features)
     raw_distance = pc_distance(x)
     median = np.median(raw_distance[np.triu_indices(len(x), 1)])
     linear = x @ x.T / np.trace(x.T @ x) * len(x)
@@ -99,6 +112,27 @@ def ceiling_kernels(family):
         pool = without_loudness(_state["pool"])
         _state["wild_raw_kernels"] = all_input_kernels(pool.pcs, pool.raw, _state["kernels"].lengths)
     return _state["wild_raw_kernels"]
+
+
+def taste_ceiling_kernels(family):
+    """Ceiling kernels over the features the taste generator saw (None: same as the model pool)."""
+    if _state["taste_pool"] is _state["pool"]:
+        return None
+    wild = family in HELDOUT_FAMILIES
+    if wild not in _state["taste_kernels"]:
+        taste = without_loudness(_state["taste_pool"]) if wild else _state["taste_pool"]
+        _state["taste_kernels"][wild] = all_input_kernels(taste.pcs, taste.raw, _state["kernels"].lengths)
+    return _state["taste_kernels"][wild]
+
+
+def emb_ceiling_kernels():
+    """Ceiling kernels over the embedding block the plain "emb" model input reads."""
+    pool = _state["pool"]
+    if getattr(pool, "emb", None) is None or pool.emb.shape[1] < EMB_COMPONENTS:
+        return None
+    if _state["emb_kernels"] is None:
+        _state["emb_kernels"] = feature_kernels(pool.emb[:, :EMB_COMPONENTS], _state["kernels"].lengths)
+    return _state["emb_kernels"]
 
 
 def ranks(values):
@@ -296,12 +330,19 @@ def session(job):
         model.add(i, j, chose_first)
         if trial + 1 in CHECKPOINTS:
             rows.append(measure(listener, model, trial + 1, (first, second), shortlist_rng))
+            if weights := block_weights(model.hyper):
+                rows[-1]["block_weights"] = weights
     seconds = round(time.perf_counter() - started, 1)
     ceiling_pc = ceiling_raw = ceiling_seconds = None
+    extra_ceilings = {}
     if compute_ceilings:
         started = time.perf_counter()
         ceiling_pc = ceiling(listener.utility)
         ceiling_raw = ridge_ceiling(listener.utility, ceiling_kernels(family))
+        if (kernels := taste_ceiling_kernels(family)) is not None:
+            extra_ceilings["ceiling_taste"] = ridge_ceiling(listener.utility, kernels)
+        if (kernels := emb_ceiling_kernels()) is not None:
+            extra_ceilings["ceiling_emb"] = ridge_ceiling(listener.utility, kernels)
         ceiling_seconds = round(time.perf_counter() - started, 3)
     legacy_pilot = seed_set == "pilot" and strategy.name in PILOT_SELECTORS and strategy.name != "random"
     base = {"family": family, "snr": listener.snr, "rep": rep, "strategy": strategy.name,
@@ -312,11 +353,22 @@ def session(job):
             "ceiling_seconds": ceiling_seconds,
             "ceiling": None if legacy_pilot else ceiling_pc,
             "hyper": model.hyper, "evidence_fallbacks": getattr(model, "evidence_fallbacks", 0),
-            "refit_applications": model.refit_applications}
+            "refit_applications": model.refit_applications, **extra_ceilings}
+    if _state.get("taste_features", "acoustic") != "acoustic":
+        base["taste_features"] = _state["taste_features"]
     if legacy_pilot and compute_ceilings:
         # Preserve the archive's random-only ceiling column for built-in pilot strategies.
         base["ceiling_pcs"] = ceiling_pc
     return [{**base, **row} for row in rows]
+
+
+def block_weights(hyper):
+    """Input-block weights of a several-block gp (PC, raw, embedding order), else None."""
+    if "blocks" in hyper:
+        return [float(weight) for weight in hyper["blocks"]]
+    if "split" in hyper:
+        return [float(hyper["split"]), float(1 - hyper["split"])]
+    return None
 
 
 def family_multipliers(value):
@@ -356,7 +408,12 @@ def main(argv=None):
     cpus = os.cpu_count() or 1
     parser.add_argument("--workers", type=int, default=cpus if "BURST_TASK" in os.environ else max(1, cpus - 2))
     parser.add_argument("--out", type=Path, default=Path("data/bench/results.jsonl"))
+    parser.add_argument("--embedding", help='embedding axes to load from the catalog, e.g. "ECAPA"')
+    parser.add_argument("--taste-features", choices=TASTE_FEATURES, default="acoustic",
+                        help="features the simulated tastes are drawn from (bench.voices.taste_pool)")
     args = parser.parse_args(burst_arguments(sys.argv[1:] if argv is None else argv))
+    if args.taste_features != "acoustic" and not args.embedding:
+        parser.error(f"--taste-features {args.taste_features} needs --embedding")
     try:
         for family in args.families:
             check_seed_set(family, args.seed_set)
@@ -372,6 +429,9 @@ def main(argv=None):
     names = list(dict.fromkeys(args.strategies or configured))
     if unknown := set(names) - registry.keys():
         parser.error(f"unknown strategies: {', '.join(sorted(unknown))}")
+    if not args.embedding and any("emb" in str(registry[name].model_options.get("inputs", ""))
+                                  for name in names):
+        parser.error("strategies with embedding inputs need --embedding")
 
     done = {resume_key(row) for row in read_rows(args.out)} if args.out.is_file() else set()
     trials = [trial for trial in CHECKPOINTS if trial <= args.budget]
@@ -395,12 +455,14 @@ def main(argv=None):
     if not jobs:
         return
     try:
-        pools = load_pools() if os.environ.get("BENCH_TASTE_VOICES") else None
+        separate = os.environ.get("BENCH_TASTE_VOICES") or args.embedding
+        pools = load_pools(args.embedding, args.taste_features) if separate else None
     except (OSError, ValueError) as error:
         parser.error(str(error))
     args.out.parent.mkdir(parents=True, exist_ok=True)
     started = time.time()
-    with (Workers(min(args.workers, len(jobs)), initializer=setup, initargs=(pools,)) as workers,
+    with (Workers(min(args.workers, len(jobs)), initializer=setup,
+                  initargs=(pools, args.taste_features)) as workers,
           args.out.open("a") as out):
         for count, rows in enumerate(workers.imap_unordered(session, jobs), start=1):
             for row in rows:

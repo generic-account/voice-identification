@@ -171,6 +171,18 @@ Full log, tables and configs: `docs/research/search-round-2.md`; results in
   stays responsive. A refit at 400 votes takes about 45 s in Node, more on a phone. Hidden voices
   are masked in every rule.
 
+### Speaker embeddings in the model (2026-12-15)
+`docs/research/embeddings-in-model.md` compares pc10+raw (live), pc10, ECAPA 1–10 (`inputs="emb"`)
+and pc10+raw+emb (three blocks, learn_mix weights in `hyper["blocks"]`).
+- Tastes were drawn from acoustic, ECAPA or mixed features: `bench.run --embedding ECAPA
+  --taste-features ...`.
+- Results:
+  - The three-block model gains a lot on ECAPA tastes (accuracy +0.28).
+  - It costs −0.06 accuracy and −0.13 worst family on acoustic tastes at 200 comparisons.
+  - It gains no consistent liked areas.
+- The live page keeps pc10+raw. Next step: tune the three-block model (ECAPA prior or start
+  weight, shortlist geometry) before discarding it.
+
 ### In progress / not started
 - Done 2026-12-14: learn_mix is ported, and the page uses `mix-bald50-modes50-w40+ep-rawmix` with refit
   lag 18. Against mix+raw it has accuracy +0.020 [+0.008, +0.032], and liked areas are level.

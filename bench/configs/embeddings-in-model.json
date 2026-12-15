@@ -1,0 +1,34 @@
+[
+ {
+  "name": "mix-bald50-modes50-w40+ep-rawmix-lag18",
+  "model": "gp",
+  "rule": "mix",
+  "epsilon": 0.15,
+  "rule_options": {"warmup": 40, "mix": {"bald": 0.5, "modes": 0.5}},
+  "model_options": {"evidence": "ep", "inputs": "pc10+raw", "learn_mix": true, "refit_lag": 18}
+ },
+ {
+  "name": "mix-bald50-modes50-w40+ep-pc10mix-lag18",
+  "model": "gp",
+  "rule": "mix",
+  "epsilon": 0.15,
+  "rule_options": {"warmup": 40, "mix": {"bald": 0.5, "modes": 0.5}},
+  "model_options": {"evidence": "ep", "inputs": "pc10", "learn_mix": true, "refit_lag": 18}
+ },
+ {
+  "name": "mix-bald50-modes50-w40+ep-embmix-lag18",
+  "model": "gp",
+  "rule": "mix",
+  "epsilon": 0.15,
+  "rule_options": {"warmup": 40, "mix": {"bald": 0.5, "modes": 0.5}},
+  "model_options": {"evidence": "ep", "inputs": "emb", "learn_mix": true, "refit_lag": 18}
+ },
+ {
+  "name": "mix-bald50-modes50-w40+ep-rawembmix-lag18",
+  "model": "gp",
+  "rule": "mix",
+  "epsilon": 0.15,
+  "rule_options": {"warmup": 40, "mix": {"bald": 0.5, "modes": 0.5}},
+  "model_options": {"evidence": "ep", "inputs": "pc10+raw+emb", "learn_mix": true, "refit_lag": 18}
+ }
+]

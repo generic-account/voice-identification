@@ -31,8 +31,15 @@ bench/tests/test_model.py). Each option is independent:
 - evidence=      "hessian" for optional models, "fisher" for the pilot, or
                   "ep" for expectation propagation at refits.
 - average="bma"   mixture over the best settings by evidence plus log prior.
-- inputs=         "pc10" (default), "raw", "pc10+raw", "rawpca<k>" (gp only).
-                  "pc10+raw" uses equal block weights unless learn_mix is on.
+- inputs=         "pc10" (default), "raw", "pc10+raw", "rawpca<k>" (gp only), and the
+                  speaker-embedding block "emb" (first EMB_COMPONENTS components of
+                  Kernels(pool).emb) or "emb<k>" (first k), alone or as "pc10+emb",
+                  "raw+emb", "pc10+raw+emb". Several blocks use equal block weights
+                  unless learn_mix is on. learn_mix fits two blocks' weights as the
+                  "split" logit; three blocks get hyper["blocks"], one weight per block
+                  (summing to 1), fitted as softmax log-weights with the same prior and
+                  bounds as the other shares and profiled on the grid at equal weights
+                  and at each block weighted BLOCK_EMPHASIS times each other block.
 - additive=True   adds a first-order additive Matern component (gp only).
 - scales=        "single" (default), "multi" or "multi3" (gp only, not with ARD). Multi
                   splits the Matern part into components at the selected length L and at
@@ -126,7 +133,10 @@ SCALE_KINDS = {"single": 0, "multi": 1, "multi3": 2}   # number of shorter compo
 FINE_NAMES = ("fine", "fine2")
 PAIR_PROFILE_ROUNDS = 3   # multi-scale grid stage: re-profiles of (length, fine) after the rest
 SCALE_RATIO_MAX = 100.0   # L / ratio^2 must stay a usable length (multi3 squares the ratio)
-INPUT_KINDS = re.compile(r"^(pc10|raw|pc10\+raw|rawpca[1-9][0-9]*)$")
+INPUT_KINDS = re.compile(r"^(pc10|raw|pc10\+raw|rawpca[1-9][0-9]*"
+                         r"|(pc10\+)?(raw\+)?emb([1-9][0-9]*)?)$")
+EMB_COMPONENTS = 10  # components of the embedding block named plain "emb"
+BLOCK_EMPHASIS = 3.0  # grid stage, 3+ blocks: one block at this many times each other's weight
 SHARE_BOUND = 4.0    # continuous stage: logits within +-4 of the grid optimum
 LENGTH_BOUND = 3.0   # log lengths within +-3 (a factor of 20)
 MIN_LAPSE = np.finfo(float).tiny
@@ -229,12 +239,14 @@ class Kernels:
     columns used to clean the explorer PCA.
     """
 
-    def __init__(self, pcs, raw=None, *, raw_names=None):
+    def __init__(self, pcs, raw=None, *, raw_names=None, emb=None):
         if hasattr(pcs, "pcs"):  # a voices.Pool
             if raw is None or raw is pcs.raw:
                 raw = pcs.raw
                 if raw_names is None:
                     raw_names = pcs.raw_names or None
+            if emb is None:
+                emb = getattr(pcs, "emb", None)
             pcs = pcs.pcs
         x = pcs - pcs.mean(axis=0)
         self.n = len(x)
@@ -263,6 +275,12 @@ class Kernels:
                 if raw.shape[1] == 0:
                     raise ValueError("raw must contain a measurement independent of absolute loudness")
             self.raw = standardize(raw)
+        self.emb = None
+        if emb is not None:
+            emb = np.asarray(emb, dtype=float)
+            if emb.ndim != 2 or emb.shape[0] != self.n or emb.shape[1] == 0:
+                raise ValueError("emb must contain one row per voice and at least one component")
+            self.emb = emb
         self._distance = distance
         self._blocks, self._spaces = {}, {}
 
@@ -270,6 +288,15 @@ class Kernels:
         if name not in self._blocks:
             if name == "pc10":
                 block = Block(self.pcs, linear=self.linear, distance=self._distance, matern=self.matern)
+            elif name.startswith("emb"):
+                # Leading speaker-embedding components, standardized like the measurements.
+                if self.emb is None:
+                    raise ValueError(f"inputs {name!r} need an embedding block: use "
+                                     "Kernels(load_pool(..., embedding=...))")
+                k = int(name[len("emb"):] or EMB_COMPONENTS)
+                if k > self.emb.shape[1]:
+                    raise ValueError(f"{name} asks for {k} components; the pool has {self.emb.shape[1]}")
+                block = Block(standardize(self.emb[:, :k]))
             elif self.raw is None:
                 raise ValueError(f"inputs {name!r} need the raw measurements: use Kernels(pool)")
             elif name == "raw":
@@ -799,6 +826,8 @@ class Model:
                 raise ValueError("multi-scale kernels apply to the gp family without ARD")
             if fine_inputs == "raw" and inputs == "pc10":
                 raise ValueError("fine_inputs='raw' needs inputs with a non-PC block")
+            if fine_inputs == "raw" and isinstance(inputs, str) and inputs.count("+") > 1:
+                raise ValueError("fine_inputs='raw' supports at most two input blocks")
         self.fine_names = FINE_NAMES[:SCALE_KINDS[scales]]
         self.refit_lag = int(refit_lag)
         self.refit_applications = []
@@ -950,6 +979,29 @@ class Model:
     def _two_blocks(self):
         return self.family == "gp" and len(self.space.blocks) == 2
 
+    def _many_blocks(self):
+        """Three or more input blocks: weights in hyper["blocks"] (two blocks use "split")."""
+        return self.family == "gp" and len(self.space.blocks) > 2
+
+    def _block_weights(self, hyper):
+        count = len(self.space.blocks)
+        if count == 2:
+            split = hyper.get("split", 1.0)
+            return [split, 1 - split]
+        if count > 2:
+            return list(hyper["blocks"])
+        return [1.0]
+
+    def _block_grid(self):
+        """Grid-stage block weights for 3+ blocks: equal, then each block emphasized."""
+        count = len(self.space.blocks)
+        grid = [(1 / count,) * count]
+        for heavy in range(count):
+            weights = np.ones(count)
+            weights[heavy] = BLOCK_EMPHASIS
+            grid.append(tuple(map(float, weights / weights.sum())))
+        return grid
+
     def _extras_start(self):
         """Grid-stage start values of the settings beyond the pilot grid."""
         extras = {"lapse": self._lapse_now}
@@ -959,6 +1011,8 @@ class Model:
                 extras.update(additive=ADDITIVE_SHARES[0], additive_length=1.0)
             if self._two_blocks():
                 extras["split"] = 0.5
+            elif self._many_blocks():
+                extras["blocks"] = self._block_grid()[0]
             for name in self.fine_names:
                 extras[name] = FINE_SHARES[1]
         return extras
@@ -970,6 +1024,8 @@ class Model:
                          for a in ADDITIVE_SHARES for l in ADDITIVE_LENGTHS])
         if self._two_blocks() and self.options["learn_mix"]:
             axes.append([{"split": r} for r in SPLITS])
+        elif self._many_blocks() and self.options["learn_mix"]:
+            axes.append([{"blocks": weights} for weights in self._block_grid()])
         for name in self.fine_names:
             axes.append([{name: share} for share in FINE_SHARES])
         if self.options["lapse"] == "fit":
@@ -987,8 +1043,7 @@ class Model:
             return self.kernels.columns(self.family, {}, index)[index]
         take = (lambda M: M) if index is None else (lambda M: M[np.ix_(index, index)])
         blocks = self.space.blocks
-        split = hyper.get("split", 1.0)
-        block_weights = [split, 1 - split] if len(blocks) == 2 else [1.0]
+        block_weights = self._block_weights(hyper)
         materns, linears, slopes = [], [], []
         offset = 0
         for block in blocks:
@@ -1287,6 +1342,8 @@ class Model:
             theta.extend(np.log([shares[name] for name in self._share_names()]))
             if self._two_blocks():
                 theta.append(np.log(hyper["split"] / (1 - hyper["split"])))
+            elif self._many_blocks():
+                theta.extend(np.log(hyper["blocks"]))
         return np.array(theta, dtype=float)
 
     def _from_theta(self, theta, base):
@@ -1313,6 +1370,9 @@ class Model:
                     hyper[name] = float(by_name[name] / total)
             if self._two_blocks():
                 hyper["split"] = float(1 / (1 + np.exp(-theta[at])))
+            elif self._many_blocks():
+                count = len(self.space.blocks)
+                hyper["blocks"] = tuple(map(float, _softmax(theta[at:at + count])))
         return hyper
 
     def _prior(self, center):
@@ -1326,6 +1386,8 @@ class Model:
             bound += [LENGTH_BOUND] * self.space.d
         if self.options["learn_mix"]:
             extra = len(self._share_names()) + (1 if self._two_blocks() else 0)
+            if self._many_blocks():
+                extra += len(self.space.blocks)
             sd += [self.options["mix_prior_sd"]] * extra
             bound += [SHARE_BOUND] * extra
         sd, bound = np.array(sd), np.array(bound)
@@ -1408,6 +1470,21 @@ class Model:
                     for w, ks in zip(parts["w_fines"], parts["fine_blocks"]):
                         diff += w * (ks[0] - ks[1])
                 gradient.append(scale2 * rho * (1 - rho) * np.vdot(G, diff))
+            elif self._many_blocks():
+                # dE/dw_b on each block's pieces; log-weights through a softmax give
+                # dE/dtheta_b = w_b (dE/dw_b - sum_j w_j dE/dw_j).
+                on_block = []
+                for b in range(len(self.space.blocks)):
+                    piece = (parts["w_matern"] * parts["materns"][b]
+                             + parts["w_linear"] * parts["linears"][b])
+                    if self.options["additive"]:
+                        piece = piece + hyper["additive"] * parts["additives"][b]
+                    for w, ks in zip(parts["w_fines"], parts["fine_blocks"]):
+                        piece = piece + w * ks[b]
+                    on_block.append(scale2 * np.vdot(G, piece))
+                weights = np.array(parts["block_weights"])
+                on_block = np.array(on_block)
+                gradient.extend(weights * (on_block - weights @ on_block))
         return evidence, np.array(gradient)
 
     def _fit_continuous(self, data, grid_best, warm):
@@ -1431,5 +1508,5 @@ class Model:
         x, _ = _lbfgs_box(objective, x0, lower, upper, self.options["fit_iterations"], start)
         hyper = self._from_theta(x, base)
         self._previous = {k: hyper[k] for k in ("scale", "lengths", "linear", "nugget", "additive", "split",
-                                                *FINE_NAMES) if k in hyper}
+                                                "blocks", *FINE_NAMES) if k in hyper}
         return x, center, sd, lower, upper
